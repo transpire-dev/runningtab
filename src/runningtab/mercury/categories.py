@@ -54,6 +54,14 @@ from runningtab.mercury.models import Category, Transaction, parse_category
 
 # Expenses. Spend arrives on a card, as a reimbursement, and as a wire or ACH,
 # so every picker offers these.
+#
+# One asset account is offered too, the one the chart tags
+# `pending-resolution`, and it is found by that tag rather than a number. A
+# charge the company is contesting is money it expects back, so the charge
+# coded there -- and the refund coded against it -- is the whole truth about
+# that bank line, as spend is. It arrives on a card or as a wire or ACH, never
+# as a reimbursement: that is a person's own spend paid back, not a vendor's
+# charge somebody disputes.
 EXPENSE_PREFIX = "5"
 # Member capital contributions (31xx) and revenue (4xxx): money coming in. It
 # arrives as a wire or an ACH credit, never as card spend and never as a
@@ -126,9 +134,13 @@ def desired_categories(entries: list[ChartEntry]) -> list[DesiredCategory]:
     by_number = {entry.account.number: entry for entry in entries}
     wanted: list[DesiredCategory] = []
     for account in postable_accounts([entry.account for entry in entries]):
-        if by_number[account.number].no_bank_line:
+        entry = by_number[account.number]
+        if entry.no_bank_line:
             continue
-        if account.number.startswith(EXPENSE_PREFIX):
+        if entry.pending_resolution:
+            card = other = True
+            reimbursements = False
+        elif account.number.startswith(EXPENSE_PREFIX):
             card = reimbursements = other = True
         elif account.number.startswith(INCOMING_PREFIXES):
             card = reimbursements = False

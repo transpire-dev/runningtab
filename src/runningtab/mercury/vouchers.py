@@ -73,6 +73,11 @@ CANCELLED = 2
 # deliberately absent -- a customer payment clears a Sales Invoice through a
 # Payment Entry, and a bare entry crediting revenue would book the income twice
 # and leave the invoice outstanding.
+#
+# The account the chart tags `pending-resolution` joins them, named to `Chart`
+# by the tag and never by its number. A charge the company is contesting is
+# money it expects back: the entry moving it from the bank account into that
+# asset is the whole truth, and the refund is the same entry reversed.
 EXPENSE_PREFIX = "5"
 MEMBER_CAPITAL_PREFIX = "31"
 
@@ -140,18 +145,29 @@ class Chart:
     """
 
     postable: dict[str, str]
+    # The number of the account `chart.coa` tags `pending-resolution`, when the
+    # caller read the tags. A chart loaded from bare accounts has none, and
+    # then drafts nothing for that account.
+    pending_resolution: str | None = None
 
     @classmethod
-    def load(cls, accounts: Iterable[DesiredAccount]) -> Chart:
+    def load(cls, accounts: Iterable[DesiredAccount], *, pending_resolution: str | None = None) -> Chart:
         """The chart as this module reads it, from the books directory's parsed chart."""
         chart = list(accounts)
-        return cls({account.number: account.name for account in postable_accounts(chart)})
+        return cls(
+            {account.number: account.name for account in postable_accounts(chart)},
+            pending_resolution=pending_resolution,
+        )
 
     def drafts_a_voucher(self, number: str) -> bool:
         """Whether a two-line entry against the bank account describes this account completely."""
         if number not in self.postable:
             return False
-        return number.startswith(MEMBER_CAPITAL_PREFIX) or number.startswith(EXPENSE_PREFIX)
+        return (
+            number == self.pending_resolution
+            or number.startswith(MEMBER_CAPITAL_PREFIX)
+            or number.startswith(EXPENSE_PREFIX)
+        )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -199,7 +215,7 @@ def coded_account(transaction: Transaction, chart: Chart) -> tuple[str | None, s
 
     `(number, None)` when a voucher should be drafted. `(None, None)` when the
     row simply is not one this drafts -- no code at all, which the run already
-    reports as `uncoded`, or a code outside the two account families, which a
+    reports as `uncoded`, or a code `Chart.drafts_a_voucher` declines, which a
     person picked deliberately and which rides to the reconciliation screen on
     the Bank Transaction either way. `(None, the code)` when the code itself is
     the problem, which is one problem for the whole run rather than one per row.
