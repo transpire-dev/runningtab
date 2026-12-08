@@ -27,10 +27,11 @@ from runningtab.mercury.ingest import (
 )
 from runningtab.mercury.mapping import Mapping
 from runningtab.mercury.models import parse_event
+from runningtab.mercury.session import read_vendor_site
 from runningtab.mercury.state import IngestState, NoCursorError, StaleCursorError
 from runningtab.mercury.vouchers import Unneeded
 from runningtab.period.lock import LockState
-from tests.conftest import all_transactions, by_id, payload, transactions_from
+from tests.conftest import all_transactions, by_id, example_vendors, payload, transactions_from
 from tests.test_mercury_posting import _Site
 
 NOW = dt.datetime(2026, 9, 1, 12, 0, tzinfo=dt.UTC)
@@ -220,6 +221,23 @@ def test_a_snapshot_posts_one_bank_transaction_per_settled_transaction(
     # Each Journal Entry is a draft proposed beside a settled row a person has
     # coded -- never a second copy of a statement line.
     assert vouchers(site) == VOUCHER_ROWS
+
+
+def test_a_snapshot_posts_a_card_row_with_its_supplier_as_party(mercury, ledger, site, posting_ctx, state) -> None:
+    site.documents[("Supplier", "Microsoft")] = {"supplier_name": "Microsoft", "disabled": 0}
+    ctx = dataclasses.replace(posting_ctx, vendor_site=read_vendor_site(ledger, example_vendors()))
+    run_snapshot(mercury, ledger, ctx, state, now=NOW)
+    rows = bank_rows(site)
+    assert (rows["txn_card_saas"]["party_type"], rows["txn_card_saas"]["party"]) == ("Supplier", "Microsoft")
+    # Every row the vocabulary does not name is posted with no party at all.
+    unlisted = [row for tid, row in rows.items() if tid != "txn_card_saas"]
+    assert all("party" not in row and "party_type" not in row for row in unlisted)
+
+
+def test_a_snapshot_without_a_vendor_site_posts_no_party(mercury, ledger, site, posting_ctx, state) -> None:
+    assert posting_ctx.vendor_site is None
+    run_snapshot(mercury, ledger, posting_ctx, state, now=NOW)
+    assert all("party" not in row and "party_type" not in row for row in bank_rows(site).values())
 
 
 def test_a_snapshot_submits_every_bank_transaction_it_posts(mercury, ledger, site, posting_ctx, state) -> None:

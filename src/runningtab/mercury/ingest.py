@@ -282,7 +282,8 @@ def _post(
     """
     doc = bank_transaction(transaction, ctx)
     transaction_id = doc[TRANSACTION_ID_FIELD]
-    verdict = plan(ledger, doc, transaction, resource_version=version, posted=posted)
+    party = ctx.vendor_site.party_for(transaction) if ctx.vendor_site is not None else None
+    verdict = plan(ledger, doc, transaction, resource_version=version, posted=posted, party=party)
     if verdict.outcome is Outcome.REFUSED:
         report.attention.append((transaction_id, f"{doc['doctype']} {verdict.name} {verdict.reason}"))
         return
