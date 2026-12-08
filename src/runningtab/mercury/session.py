@@ -7,6 +7,7 @@ payloads alone.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable
 from typing import Any
 
@@ -22,7 +23,7 @@ from runningtab.mercury.mapping import Mapping, MappingError, validate_against_c
 from runningtab.mercury.posting import PAGE_ORDER, PostingContext
 from runningtab.mercury.vouchers import Chart
 from runningtab.period.lock import read_visible_lock
-from runningtab.site import Profile
+from runningtab.site import Profile, Target
 from runningtab.suppliers import SupplierPlan, plan_suppliers, read_suppliers
 from runningtab.vendors import Party, Vendors, VendorSite
 
@@ -36,6 +37,7 @@ def posting_context(
     mercury: MercuryClient | None = None,
     company: str | None = None,
     vendors: Vendors | None = None,
+    target: Target | None = None,
 ) -> PostingContext:
     """Everything a Bank Transaction needs that is not on the transaction.
 
@@ -58,6 +60,9 @@ def posting_context(
     finds the account holding disputed charges by its `pending-resolution`
     tag, and a context built without it would offer that account in the bank
     and then never draft a voucher for it.
+
+    `target` only names the site in the `access provision` command a vendor
+    problem line gives; see `read_vendor_site`.
     """
     accounts = [entry.account for entry in chart]
     unknown = validate_against_chart(mapping, {a.number for a in accounts})
@@ -77,51 +82,80 @@ def posting_context(
         chart=Chart.load(accounts, pending_resolution=pending.number if pending is not None else None),
         mercury_account_names=mercury_names,
         lock=lock,
-        vendor_site=read_vendor_site(ledger, vendors) if vendors is not None else None,
+        vendor_site=read_vendor_site(ledger, vendors, target=target) if vendors is not None else None,
     )
 
 
-_NO_PERMISSION = "the books bot cannot read {what}; run `runningtab access provision`"
 _NOT_ON_SITE = "{what} does not exist on the site; correct its name in `vendors.toml` or install the doctype"
+# The policy grants read on this party type and no other; see `runningtab.access`.
+_GRANTED_PARTY_TYPE = "Shareholder"
 
 # Only the site's refusals and absences are problem lines. A transport error
 # (connection, timeout) is left to propagate: a sync that cannot reach the site
 # should stop, not report each read as missing setup.
 
 
+@dataclasses.dataclass(frozen=True)
+class _Reader:
+    """Which credential reads the vendor side, so a refusal names the command that grants the read."""
+
+    target: Target | None
+    profile: Profile
+
+    def refused(self, doctype: str) -> str:
+        """The problem line for a read of `doctype` the site refused this credential."""
+        reader = self.profile is Profile.READER
+        flags = f" --target {self.target.value}" if self.target is not None else ""
+        flags += " --profile reader" if reader else ""
+        who = "reader" if reader else "books bot"
+        return f"the {who} may not read {doctype}; run `runningtab access provision{flags}`"
+
+    def refused_party_type(self, party_type: str) -> str:
+        """A refused `[people]` party type: provisioning fixes only the one type the policy grants."""
+        if party_type == _GRANTED_PARTY_TYPE:
+            return self.refused(party_type)
+        who = "reader" if self.profile is Profile.READER else "books bot"
+        return (
+            f"the {who} may not read {party_type}: its role is granted read on {_GRANTED_PARTY_TYPE} only, "
+            f"so a [people] party of type {party_type} needs a read grant added to runningtab's access policy"
+        )
+
+
 def _read_or_problem[**P](
-    read: Callable[P, Any], what: str, problems: list[str], *args: P.args, **kwargs: P.kwargs
+    read: Callable[P, Any], refused: str, what: str, problems: list[str], *args: P.args, **kwargs: P.kwargs
 ) -> Any | None:
-    """The result of `read(*args, **kwargs)`, or None with a problem line when the bot may not read `what`."""
+    """The result of `read(*args, **kwargs)`, or None with a problem line when the site refuses it or lacks `what`."""
     try:
         return read(*args, **kwargs)
     except PermissionError_:
-        problems.append(_NO_PERMISSION.format(what=what))
+        problems.append(refused)
     except DoesNotExistError:
         problems.append(_NOT_ON_SITE.format(what=what))
-        return None
+    return None
 
 
-def _read_dimension_field(ledger: Client, problems: list[str]) -> str | None:
+def _read_dimension_field(ledger: Client, problems: list[str], reader: _Reader) -> str | None:
     """The vendor dimension's fieldname when it is enabled and its fields exist on every doctype, else None.
 
     The site's API silently drops a field its doctype lacks, so an enabled
-    dimension row alone does not mean a vendor can be written.
+    dimension row alone does not mean a vendor can be written. A refusal names
+    the doctype refused and is told apart from a dimension that is not
+    installed: provisioning fixes the one, an administrator's install the other.
     """
     install = "`runningtab vendors install-dimension` as an administrator"
+    doctype = "Accounting Dimension"
     try:
         field = vendor_dimension_field(ledger)
+        doctype = "Custom Field"
         missing = missing_dimension_doctypes(ledger, field) if field is not None else []
     except DimensionError as error:
         problems.append(f"{error}; drafts carry no vendor")
         return None
     except PermissionError_:
-        problems.append(_NO_PERMISSION.format(what="the vendor dimension"))
+        problems.append(f"{reader.refused(doctype)}; drafts carry no vendor")
         return None
     except DoesNotExistError:
-        problems.append(
-            _NOT_ON_SITE.format(what="the Accounting Dimension or Custom Field doctype") + "; drafts carry no vendor"
-        )
+        problems.append(_NOT_ON_SITE.format(what=f"the {doctype} doctype") + "; drafts carry no vendor")
         return None
     if field is None:
         problems.append(f"no enabled Supplier accounting dimension, so drafts carry no vendor; run {install}")
@@ -139,13 +173,14 @@ def _list_names(ledger: Client, doctype: str) -> list[dict[str, Any]]:
     return list(ledger.iter_all(doctype, fields=["name"], order_by=PAGE_ORDER))
 
 
-def _read_people(ledger: Client, vendors: Vendors, problems: list[str]) -> frozenset[Party]:
+def _read_people(ledger: Client, vendors: Vendors, problems: list[str], reader: _Reader) -> frozenset[Party]:
     """The `[people]` parties whose records exist on the site, with a problem line for each that does not."""
     wanted = sorted(set(vendors.people.values()), key=lambda party: (party.party_type, party.party))
     present: set[Party] = set()
     for party_type in sorted({party.party_type for party in wanted}):
         rows = _read_or_problem(
             _list_names,
+            reader.refused_party_type(party_type),
             f"the {party_type} doctype",
             problems,
             ledger,
@@ -164,19 +199,26 @@ def _read_people(ledger: Client, vendors: Vendors, problems: list[str]) -> froze
     return frozenset(present)
 
 
-def read_vendor_site(ledger: Client, vendors: Vendors) -> VendorSite:
+def read_vendor_site(
+    ledger: Client, vendors: Vendors, *, target: Target | None = None, profile: Profile = Profile.BOT
+) -> VendorSite:
     """Everything the vendor logic needs from the site, read once so no later step asks again.
 
     Missing setup is a problem line, never an error: posting carries on and
-    leaves the vendor blank where it cannot be established.
+    leaves the vendor blank where it cannot be established. `target` and
+    `profile` say which credential is reading, so a refused read names the
+    `access provision` command that grants it.
     """
+    reader = _Reader(target, profile)
     problems: list[str] = []
-    rows = _read_or_problem(lambda: read_suppliers(ledger), "the Supplier doctype", problems)
+    rows = _read_or_problem(
+        lambda: read_suppliers(ledger), reader.refused("Supplier"), "the Supplier doctype", problems
+    )
     plan = plan_suppliers(vendors, rows) if rows is not None else SupplierPlan((), {}, (), ())
     problems.extend(f"{vendor} has no Supplier on the site; run `runningtab vendors apply`" for vendor in plan.creates)
     problems.extend(plan.refusals)
-    dimension_field = _read_dimension_field(ledger, problems)
-    people = _read_people(ledger, vendors, problems)
+    dimension_field = _read_dimension_field(ledger, problems, reader)
+    people = _read_people(ledger, vendors, problems, reader)
     return VendorSite(
         vendors=vendors,
         suppliers=dict(plan.present),

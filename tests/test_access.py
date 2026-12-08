@@ -438,7 +438,9 @@ def test_a_bot_denied_write_and_delete_on_cash_forecast_passes(monkeypatch) -> N
 def test_the_bot_and_reader_may_read_the_vendor_dimension_and_shareholders() -> None:
     # Both roles read both doctypes and write neither; the reader's write
     # absence is proven through READER_PROHIBITED like every other doctype.
-    for doctype in ("Accounting Dimension", "Shareholder"):
+    # Custom Field is how both learn the dimension's field exists; Frappe
+    # gives read on it to System Manager alone.
+    for doctype in ("Accounting Dimension", "Custom Field", "Shareholder"):
         assert _grants_by_doctype()[doctype] == frozenset({"read"})
         assert {g.doctype: g.ptypes for g in READER_GRANTS}[doctype] == frozenset({"read"})
         assert READER_PROHIBITED[doctype] == MUTATING_PTYPES

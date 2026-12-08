@@ -114,13 +114,18 @@ Each payment's vendor is recorded on the ledger with an accounting dimension tha
 
 First add Journal Entry to Accounts Settings’ **Repost Allowed DocTypes** in the desk. ERPNext decides when the dimension is created whether its field can change on a submitted entry, so do this before the next step.
 
-Run `access provision` to grant the bot what vendors need, then install the dimension on the test site and on the books, as the administrator:
+Provision the bot and the reader on each site, so both may read what vendors need. The sync reads the vendor side as the bot, and `health` reads it as the reader. Then install the dimension on the test site and on the books, as the administrator:
 
 ```sh
-runningtab access provision
+runningtab access provision --target test
+runningtab access provision --target test --profile reader
+runningtab access provision --target books
+runningtab access provision --target books --profile reader
 runningtab vendors install-dimension --target test
 runningtab vendors install-dimension --target books
 ```
+
+This version grants both roles read on Accounting Dimension, Custom Field and Shareholder. After upgrading to it, re-provision both roles on every site, whether or not the books have a `vendors.toml`. Until you do, a sync reports that the books bot may not read Custom Field and drafts no vendor, and `health` reports the same for the reader.
 
 The command creates a dimension labelled `Vendor` with the fieldname `vendor`. ERPNext adds the field to Journal Entry Account and GL Entry in a background job, so the command waits up to five minutes for both. Re-running it verifies the dimension instead of creating another. It warns when submitted entries cannot be backfilled by repost.
 

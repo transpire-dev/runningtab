@@ -1080,7 +1080,7 @@ def _untagged_check(
     """
     vendors = _books_vendors_or_raise(books)
     with Client(site_config(books.site, target, readonly=True)) as client:
-        site = read_vendor_site(client, vendors)
+        site = read_vendor_site(client, vendors, target=target, profile=Profile.READER)
         verdicts: list[EntryVerdict] = []
         if site.dimension_field is not None:
             resolved = company or coa.sole_company(client)
@@ -1978,6 +1978,7 @@ def _run_ingest(
                 mercury=mercury,
                 company=company,
                 vendors=vendors,
+                target=target,
             )
         except PeriodError as exc:
             # A bot that cannot see Books Closed Through: refused before
@@ -2069,8 +2070,8 @@ def mercury_status(ctx: typer.Context, env: EnvOption, target: TargetOption, sta
 def mercury_install_fields(ctx: typer.Context, target: TargetOption, yes: YesOption = False) -> None:
     """Create the custom fields the ingest writes, as an administrator.
 
-    The books bot cannot do this: its role carries no Custom Field permission,
-    deliberately. `mercury_transaction_id` is unique on Bank Transaction, so
+    The books bot cannot do this: its role may read Custom Field but not
+    write it, deliberately. `mercury_transaction_id` is unique on Bank Transaction, so
     once these exist the server itself refuses a second row for the same
     transaction. On Journal Entry it is not unique, so a person can amend a
     voucher; the ingest refuses a second live voucher itself. Re-running
@@ -2643,7 +2644,7 @@ def vendors_backfill_bank(
     config = site_config(books.site, target, readonly=not apply)
     typer.echo(f"site: {config.url}")
     with Client(config) as client:
-        site = read_vendor_site(client, vendors)
+        site = read_vendor_site(client, vendors, target=target, profile=Profile.BOT if apply else Profile.READER)
         changes = plan_bank_parties(transactions, bank_transaction_rows(client), site, own_account_ids=account_ids)
         for problem in site.problems:
             typer.echo(f"problem: {problem}")
@@ -2822,7 +2823,7 @@ def _entry_plan(
         resolved = company or coa.sole_company(client)
         with MercuryClient(mercury_config(books.site, MERCURY_FOR_TARGET[target])) as mercury:
             transactions, _, account_ids = read_everything(mercury)
-        site = read_vendor_site(client, vendors)
+        site = read_vendor_site(client, vendors, target=target)
         lock = read_lock(client, resolved)
         verdicts = classify_entries(client, transactions, site, lock, own_account_ids=account_ids)
     except coa.NoSoleCompanyError as exc:

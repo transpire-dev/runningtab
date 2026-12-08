@@ -740,9 +740,9 @@ _REPAIRED_PROPERTIES = ("unique", "read_only", "no_copy", "fieldtype", "allow_on
 def install_custom_fields(admin: Ledger) -> list[tuple[str, Outcome]]:
     """Create the custom fields if they are absent, repair them if they are wrong.
 
-    Needs an administrator: the books bot's role does not carry Custom Field
-    permission, deliberately -- an ingest that can reshape doctypes is a larger
-    thing than an ingest that can post into them.
+    Needs an administrator: the books bot's role may read Custom Field but
+    not write it, deliberately -- an ingest that can reshape doctypes is a
+    larger thing than an ingest that can post into them.
 
     A field that already exists is checked rather than assumed correct. One
     created by hand without `unique` looks exactly like a correct install to a
