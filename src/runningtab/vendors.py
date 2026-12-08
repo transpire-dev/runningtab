@@ -245,6 +245,20 @@ class Unlisted:
     oldest_days: int
 
 
+def is_vendor_spend(transaction: Transaction, own_account_ids: Iterable[str]) -> bool:
+    """Whether a row is money that moved with a vendor, and so needs that vendor named.
+
+    A card row of either sign counts: a refund from a vendor offsets its
+    charge in that vendor's total. A reimbursement counts only when money
+    went out. A movement between our own accounts never counts.
+    """
+    if transaction.amount == 0 or is_internal_transfer(transaction, own_account_ids):
+        return False
+    if transaction.kind == CARD_KIND:
+        return True
+    return transaction.kind == REIMBURSEMENT_KIND and transaction.amount < 0
+
+
 def unlisted(
     transactions: Iterable[Transaction],
     vendors: Vendors,
@@ -254,9 +268,8 @@ def unlisted(
 ) -> list[Unlisted]:
     """Spend `vendors` does not name, grouped by what to paste into the file, oldest first.
 
-    A card row of either sign counts: a refund from a vendor offsets its
-    charge in that vendor's total, so it needs the vendor named just as the
-    charge does. A reimbursement counts only when money went out.
+    What counts is `is_vendor_spend`: a card refund needs its vendor named
+    just as the charge does.
 
     A reimbursement can yield both a memo gap and a person gap: the file may
     know the merchant but not who was repaid, or the reverse.
@@ -272,13 +285,7 @@ def unlisted(
         found[key] = (first, [*ids, transaction.id], max(oldest, age))
 
     for transaction in transactions:
-        if (
-            not transaction.is_postable
-            or transaction.amount == 0
-            or transaction.kind not in (CARD_KIND, REIMBURSEMENT_KIND)
-            or (transaction.kind == REIMBURSEMENT_KIND and transaction.amount > 0)
-            or is_internal_transfer(transaction, own)
-        ):
+        if not transaction.is_postable or not is_vendor_spend(transaction, own):
             continue
         if transaction.kind == CARD_KIND:
             if vendors.vendor_for(transaction) is None:
