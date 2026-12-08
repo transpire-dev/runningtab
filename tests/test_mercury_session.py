@@ -19,7 +19,7 @@ from runningtab.mercury.mapping import parse_mapping
 from runningtab.mercury.session import posting_context, read_vendor_site
 from runningtab.period import PeriodError
 from runningtab.period.lock import LockState
-from runningtab.vendors import Party
+from runningtab.vendors import Party, parse_vendors
 from tests.conftest import EXAMPLE_BOOKS, TEST_MAPPING_TOML, example_vendors
 from tests.test_mercury_posting import _Site
 from tests.test_mercury_vouchers import rows
@@ -232,6 +232,66 @@ def test_a_party_type_the_bot_cannot_read_is_a_problem_naming_the_fix() -> None:
     assert vendor_site.people_present == frozenset()
     assert any("Shareholder" in line and "runningtab access provision" in line for line in vendor_site.problems)
     assert not any("SH-0001 is not on the site" in line for line in vendor_site.problems)
+
+
+class _SiteLackingDoctype(_Site):
+    """A site answering Frappe's not-found error for every list of one doctype."""
+
+    def __init__(self, doctype: str) -> None:
+        super().__init__()
+        self.lacking = doctype
+
+    def handler(self, request):
+        if request.url.path.endswith(f"/{self.lacking}"):
+            self.requests.append(request)
+            return httpx2.Response(404, json={"errors": [{"type": "DoesNotExistError", "message": "not found"}]})
+        return super().handler(request)
+
+
+TWO_PARTY_TYPES = parse_vendors(
+    """\
+[vendors.Microsoft]
+card = ["cp_workspace"]
+
+[people]
+"cp_member_1" = { party_type = "Shareholder", party = "SH-0001" }
+"cp_member_2" = { party_type = "Employee", party = "EMP-0001" }
+""",
+    source="vendors.toml",
+)
+
+
+def test_a_party_type_the_site_lacks_is_a_problem_and_the_rest_is_still_read() -> None:
+    lacking = _SiteLackingDoctype("Employee")
+    _site_with_everything(lacking)
+    with Client(SITE, transport=httpx2.MockTransport(lacking.handler)) as client:
+        vendor_site = read_vendor_site(client, TWO_PARTY_TYPES)
+    assert vendor_site.people_present == {Party("Shareholder", "SH-0001")}
+    assert vendor_site.suppliers == {"Microsoft": "Microsoft"}
+    [line] = vendor_site.problems
+    assert "Employee" in line
+    assert "vendors.toml" in line
+
+
+def test_one_refused_party_type_leaves_the_others_intact() -> None:
+    refusing = _SiteRefusingShareholders()
+    _site_with_everything(refusing)
+    refusing.documents[("Employee", "EMP-0001")] = {}
+    with Client(SITE, transport=httpx2.MockTransport(refusing.handler)) as client:
+        vendor_site = read_vendor_site(client, TWO_PARTY_TYPES)
+    assert vendor_site.people_present == {Party("Employee", "EMP-0001")}
+    [line] = vendor_site.problems
+    assert "Shareholder" in line
+    assert "runningtab access provision" in line
+
+
+def test_a_disabled_supplier_is_a_problem_and_resolves_to_no_supplier(site, ledger) -> None:
+    _site_with_everything(site)
+    site.documents[("Supplier", "Microsoft")]["disabled"] = 1
+    vendor_site = read_vendor_site(ledger, example_vendors())
+    assert vendor_site.supplier_for(rows()["txn_card_saas"]) is None
+    assert vendor_site.party_for(rows()["txn_card_saas"]) is None
+    assert any("Microsoft" in line and "disabled" in line for line in vendor_site.problems)
 
 
 def _reimbursement():
