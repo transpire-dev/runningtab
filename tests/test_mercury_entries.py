@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import inspect
 import itertools
 import json
 from decimal import Decimal
+from typing import Any
 
 import httpx2
 import pytest
@@ -24,6 +26,7 @@ from runningtab.mercury.entries import (
     EntryState,
     EntryVerdict,
     EntryWrite,
+    WriteOutcomeUnknownError,
     apply_entry_vendors,
     classify_entries,
     half_done,
@@ -44,9 +47,45 @@ GL_ENTRY = "GL Entry"
 FIELD = "vendor"
 
 
+class ListingSite(_Site):
+    """`_Site`, also answering the list shapes `half_done` sends: an `in` filter, and aliased child fields.
+
+    Frappe's v2 list returns one row per child row when a field names a child
+    table (`accounts.name as line`), and a field `a as b` comes back as `b`.
+    Any other list goes to `_Site` unchanged.
+    """
+
+    def _list(self, request: httpx2.Request, doctype: str) -> httpx2.Response:
+        filters = json.loads(request.url.params.get("filters", "[]"))
+        fields = json.loads(request.url.params.get("fields", '["name"]'))
+        if not any(f[1] == "in" for f in filters) and not any(" as " in f for f in fields):
+            return super()._list(request, doctype)
+        sources = [field.partition(" as ") for field in fields]
+        child_table = next((source.partition(".")[0] for source, _, _ in sources if "." in source), None)
+        rows = []
+        for (doctype_, name), doc in self.documents.items():
+            record: dict[str, Any] = {"name": name, **doc}
+            if doctype_ != doctype or not all(_holds(record.get(k), op, v) for k, op, v in filters):
+                continue
+            children: list[dict[str, Any]] = (record.get(child_table) or []) if child_table else [{}]
+            for child in children:
+                rows.append({
+                    alias or source: child.get(source.partition(".")[2]) if "." in source else record.get(source)
+                    for source, _, alias in sources
+                })
+        start = int(request.url.params.get("start", 0))
+        limit = request.url.params.get("limit")
+        page = rows[start:] if limit is None else rows[start : start + int(limit)]
+        return httpx2.Response(200, json={"data": page})
+
+
+def _holds(value, op: str, wanted) -> bool:
+    return value in wanted if op == "in" else value == wanted
+
+
 @pytest.fixture
 def site() -> _Site:
-    return _Site()
+    return ListingSite()
 
 
 @pytest.fixture
@@ -753,8 +792,8 @@ def test_half_done_names_entries_whose_ledger_rows_lack_the_vendor(posting_ctx, 
     writes = written(posting_ctx, ledger, site)
     # No repost ran: the lines carry the vendor, the GL rows do not.
     slept: list[float] = []
-    result = half_done(ledger, writes, FIELD, sleep=slept.append, clock=ticking(1000.0))
-    assert result == [(writes[0].verdict, "ledger rows not tagged")]
+    result = half_done(ledger, writes, FIELD, sleep=slept.append, clock=ticking(10_000.0))
+    assert result == [(writes[0], "ledger rows not tagged")]
     assert slept == []
 
 
@@ -764,21 +803,21 @@ def test_half_done_is_clean_when_the_repost_remakes_the_rows_with_the_same_accou
     writes = written(posting_ctx, ledger, site)
     repost(site, "JE-1")
     assert not {name for name, *_ in writes[0].ledger_before} & set(live_gl_rows(site, "JE-1"))
-    assert half_done(ledger, writes, FIELD, sleep=lambda _s: None, clock=ticking(1000.0)) == []
+    assert half_done(ledger, writes, FIELD, sleep=lambda _s: None, clock=ticking(10_000.0)) == []
 
 
 def test_half_done_reports_a_repost_that_tags_the_rows_but_changes_an_amount(posting_ctx, ledger, site) -> None:
     writes = written(posting_ctx, ledger, site)
     repost(site, "JE-1", drift=0.01)
-    result = half_done(ledger, writes, FIELD, sleep=lambda _s: None, clock=ticking(1000.0))
-    assert result == [(writes[0].verdict, "ledger rows changed")]
+    result = half_done(ledger, writes, FIELD, sleep=lambda _s: None, clock=ticking(10_000.0))
+    assert result == [(writes[0], "ledger rows changed")]
 
 
 def test_half_done_reports_a_repost_that_loses_a_row(posting_ctx, ledger, site) -> None:
     writes = written(posting_ctx, ledger, site)
     repost(site, "JE-1", drop_one=True)
-    result = half_done(ledger, writes, FIELD, sleep=lambda _s: None, clock=ticking(1000.0))
-    assert result == [(writes[0].verdict, "ledger rows changed")]
+    result = half_done(ledger, writes, FIELD, sleep=lambda _s: None, clock=ticking(10_000.0))
+    assert result == [(writes[0], "ledger rows changed")]
 
 
 def test_half_done_names_an_entry_whose_lines_lost_the_vendor(posting_ctx, ledger, site) -> None:
@@ -786,8 +825,8 @@ def test_half_done_names_an_entry_whose_lines_lost_the_vendor(posting_ctx, ledge
     repost(site, "JE-1")
     for line in site.documents[(JOURNAL_ENTRY, "JE-1")]["accounts"]:
         line[FIELD] = None
-    result = half_done(ledger, writes, FIELD, sleep=lambda _s: None, clock=ticking(1000.0))
-    assert result == [(writes[0].verdict, "lines not tagged")]
+    result = half_done(ledger, writes, FIELD, sleep=lambda _s: None, clock=ticking(10_000.0))
+    assert result == [(writes[0], "lines not tagged")]
 
 
 def test_half_done_waits_for_a_repost_that_lands_later(posting_ctx, ledger, site) -> None:
@@ -809,5 +848,141 @@ def test_half_done_checks_only_entries_that_were_written(posting_ctx, ledger, si
     site.edit_as_a_person(JOURNAL_ENTRY, "JE-1", title="a person's title")
     writes = apply(ledger, verdicts)
     site.requests.clear()
-    assert half_done(ledger, writes, FIELD, sleep=lambda _s: None, clock=ticking(1000.0)) == []
+    assert half_done(ledger, writes, FIELD, sleep=lambda _s: None, clock=ticking(10_000.0)) == []
     assert site.requests == []
+
+
+def test_half_done_waits_longer_than_erpnexts_own_repost_job() -> None:
+    # ERPNext v16 enqueues the repost on the `long` queue with a 1500 s
+    # timeout (repost_accounting_ledger.py, `_enqueue_repost`); a shorter wait
+    # would report healthy reposts as half done.
+    parameters = inspect.signature(half_done).parameters
+    assert parameters["timeout_s"].default == 1800.0
+    assert parameters["poll_s"].default == 30.0
+
+
+def document_gets(site: _Site) -> list[httpx2.Request]:
+    """Requests for one whole document: `/document/<doctype>/<name>`, as opposed to a list."""
+    return [r for r in site.requests if r.method == "GET" and r.url.path.split("/")[-3] == "document"]
+
+
+def test_each_poll_costs_two_lists_however_many_entries_are_pending(posting_ctx, ledger, site) -> None:
+    lock_company(site)
+    for name in ("JE-1", "JE-2", "JE-3"):
+        submit(site, name, rows()["txn_card_saas"], "5204", posting_ctx)
+    writes = apply(ledger, classify(ledger))
+    assert [write.result for write in writes] == ["written"] * 3
+    site.requests.clear()
+    polls: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        polls.append(seconds)
+        if len(polls) == 2:
+            for name in ("JE-1", "JE-2", "JE-3"):
+                repost(site, name)
+
+    assert half_done(ledger, writes, FIELD, sleep=sleep, clock=ticking(1.0)) == []
+    assert document_gets(site) == []
+    assert len(site.requests) == 2 * (len(polls) + 1) == 6
+
+
+# --- a write whose outcome is unknown ---------------------------------------
+
+
+def answering(site: _Site, put):
+    """`site`, with each PUT handed to `put(request)` instead."""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "PUT":
+            return put(request)
+        return site.handler(request)
+
+    return handler
+
+
+def bad_gateway() -> httpx2.Response:
+    return httpx2.Response(502, text="<html>502 Bad Gateway</html>")
+
+
+def test_a_write_that_commits_then_answers_502_is_written_and_checked(posting_ctx, site) -> None:
+    lock_company(site)
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
+
+    def commit_then_fail(request: httpx2.Request) -> httpx2.Response:
+        site.handler(request)
+        return bad_gateway()
+
+    with Client(SITE, transport=httpx2.MockTransport(answering(site, commit_then_fail)), retry_delays=()) as ledger:
+        (write,) = apply(ledger, classify(ledger))
+        assert write.result == "written"
+        assert len(write.ledger_before) == 2
+        assert half_done(ledger, [write], FIELD, sleep=lambda _s: None, clock=ticking(10_000.0)) == [
+            (write, "ledger rows not tagged")
+        ]
+        repost(site, "JE-1")
+        assert half_done(ledger, [write], FIELD, sleep=lambda _s: None, clock=ticking(10_000.0)) == []
+
+
+def test_a_write_that_fails_502_without_committing_is_not_written(posting_ctx, site) -> None:
+    lock_company(site)
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
+    with Client(
+        SITE, transport=httpx2.MockTransport(answering(site, lambda _r: bad_gateway())), retry_delays=()
+    ) as ledger:
+        (write,) = apply(ledger, classify(ledger))
+    assert write.result.startswith("not written: ")
+    assert "502" in write.result
+    assert all(line.get(FIELD) is None for line in site.documents[(JOURNAL_ENTRY, "JE-1")]["accounts"])
+
+
+def test_a_transport_error_on_the_write_and_on_the_reread_stops_the_run(posting_ctx, site) -> None:
+    lock_company(site)
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
+    submit(site, "JE-2", rows()["txn_card_saas"], "5204", posting_ctx)
+    broken = False
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal broken
+        if request.method == "PUT" and request.url.path.endswith("/JE-1"):
+            broken = True
+        if broken:
+            site.requests.append(request)
+            raise httpx2.ConnectError("connection reset", request=request)
+        return site.handler(request)
+
+    with Client(SITE, transport=httpx2.MockTransport(handler), retry_delays=()) as ledger:
+        verdicts = classify(ledger)
+        with pytest.raises(WriteOutcomeUnknownError) as raised:
+            apply(ledger, verdicts)
+    assert raised.value.write.verdict.journal_entry == "JE-1"
+    assert len(raised.value.write.ledger_before) == 2
+    assert "connection reset" in raised.value.reason
+    assert [r.url.path.split("/")[-1] for r in puts(site)] == ["JE-1"]
+
+
+def test_a_transport_error_before_the_write_is_not_written(posting_ctx, site) -> None:
+    lock_company(site)
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path.endswith("/Company/Example%20Co") or request.url.path.endswith("/Company/Example Co"):
+            raise httpx2.ConnectError("connection reset", request=request)
+        return site.handler(request)
+
+    with Client(SITE, transport=httpx2.MockTransport(handler), retry_delays=()) as ledger:
+        (write,) = apply(ledger, classify(ledger))
+    assert write.result == "not written: connection reset"
+    assert puts(site) == []
+
+
+def test_a_refusal_reads_as_the_sites_message(posting_ctx, site) -> None:
+    lock_company(site)
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
+
+    def refuse(_request: httpx2.Request) -> httpx2.Response:
+        message = "Not allowed to change <strong>Vendor</strong> after submission"
+        return httpx2.Response(417, json={"errors": [{"type": "ValidationError", "message": message}]})
+
+    with Client(SITE, transport=httpx2.MockTransport(answering(site, refuse)), retry_delays=()) as ledger:
+        (write,) = apply(ledger, classify(ledger))
+    assert write.result == "Not allowed to change Vendor after submission"

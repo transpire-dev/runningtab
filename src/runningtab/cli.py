@@ -90,11 +90,13 @@ from runningtab.mercury.categories import (
 )
 from runningtab.mercury.client import BASE_URLS, MercuryClient, MercuryEnv, MercuryError
 from runningtab.mercury.entries import (
+    NOT_WRITTEN,
     WRITTEN,
     EntryGroup,
     EntryState,
     EntryVerdict,
     EntryWrite,
+    WriteOutcomeUnknownError,
     apply_entry_vendors,
     classify_entries,
     half_done,
@@ -2730,20 +2732,31 @@ def _refuse_unready_dimension(client: Client) -> str:
     return field
 
 
-def _stopped(exc: FrappeError, writes: list[EntryWrite]) -> NoReturn:
-    """A run the site ended part way: why, and every entry already written, which no check has seen yet."""
+def _site_failure(exc: FrappeError | httpx2.TransportError) -> str:
+    """What went wrong talking to the site, in one clause: the site's own words, or the connection's."""
+    if isinstance(exc, httpx2.TransportError):
+        return str(exc) or type(exc).__name__
+    return plain_message(exc.message)
+
+
+def _why_stopped(exc: FrappeError | httpx2.TransportError) -> str:
     if isinstance(exc, PermissionError_):
-        why = "the site refused the credential"
-    elif isinstance(exc, RateLimitError):
-        why = "the site is rate limiting us"
-    else:
-        why = "the site said no"
-    typer.echo(f"stopped: {why}: {plain_message(exc.message)}")
-    done = [write.verdict.journal_entry for write in writes if write.result == WRITTEN]
-    typer.echo(f"written before it: {', '.join(done) or 'none'}")
-    if done:
-        typer.echo("their ledger rows were not checked; run the plan again to see each one's state")
-    raise typer.Exit(code=1) from exc
+        return f"the site refused the credential: {_site_failure(exc)}"
+    if isinstance(exc, RateLimitError):
+        return f"the site is rate limiting us: {_site_failure(exc)}"
+    if isinstance(exc, FrappeError):
+        return f"the site said no: {_site_failure(exc)}"
+    return f"the site could not be reached: {_site_failure(exc)}"
+
+
+def _print_rows_before(write: EntryWrite) -> None:
+    """An entry's GL rows as read before its write.
+
+    A later plan run sees whether the vendor landed but cannot tell whether a
+    repost changed an amount, so these rows are what a person compares with.
+    """
+    for _, account, debit, credit in write.ledger_before:
+        typer.echo(f"      before  {account}  debit {debit}  credit {credit}")
 
 
 @vendors_app.command("backfill-entries")
@@ -2781,15 +2794,15 @@ def vendors_backfill_entries(
         if not to_set:
             typer.echo("nothing to set")
             return
-        _confirm(yes, f"write the vendor on {len(to_set)} submitted entries?")
-        writes, unfinished = _apply_entry_plan(client, to_set, field, resolved)
-    if unfinished:
-        typer.echo(f"half done: {len(unfinished)}")
-        for verdict, why in unfinished:
-            typer.echo(f"  half  {verdict.journal_entry}  {why}  {_repost_desk(config.url)}")
-    elif any(write.result == WRITTEN for write in writes):
-        typer.echo("every written entry's ledger rows carry the vendor")
-    if unfinished or any(write.result != WRITTEN for write in writes):
+        _confirm(yes, f"write the vendor on {len(to_set)} submitted entries on {config.url}?")
+        writes, stopped, unknown = _write_entries(client, to_set, field, resolved)
+        # Even after a stop: reads may still work, and the check is the only
+        # thing that proves the repost kept every account and amount.
+        checked = _check_entries(client, writes, field, config.url)
+        if unknown is not None:
+            typer.echo(f"outcome unknown: {unknown.verdict.journal_entry}; its ledger rows as read before the write:")
+            _print_rows_before(unknown)
+    if stopped or not checked or any(write.result != WRITTEN for write in writes):
         raise typer.Exit(code=1)
 
 
@@ -2811,29 +2824,74 @@ def _entry_plan(
         verdicts = classify_entries(client, transactions, site, lock, own_account_ids=account_ids)
     except coa.NoSoleCompanyError as exc:
         raise typer.BadParameter(str(exc)) from exc
-    except FrappeError as exc:
-        typer.echo(f"refused: the site said no: {plain_message(exc.message)}")
+    except (FrappeError, httpx2.TransportError) as exc:
+        typer.echo(f"refused: {_why_stopped(exc)}")
         raise typer.Exit(code=1) from exc
     for problem in site.problems:
         typer.echo(f"problem: {problem}")
     return field, resolved, verdicts
 
 
-def _apply_entry_plan(
+def _write_entries(
     client: Client, to_set: list[EntryVerdict], field: str, company: str
-) -> tuple[list[EntryWrite], list[tuple[EntryVerdict, str]]]:
-    """Write each entry in turn, printing what became of it, then wait for the repost and check it."""
+) -> tuple[list[EntryWrite], bool, EntryWrite | None]:
+    """Write each entry in turn, printing what became of it.
+
+    Returns the writes, whether the run was stopped, and the entry whose write
+    was sent but whose outcome could not be learned, if that is what stopped it.
+    """
     writes: list[EntryWrite] = []
+    unknown: EntryWrite | None = None
     try:
         for verdict in to_set:
             (write,) = apply_entry_vendors(client, [verdict], field, company=company)
             writes.append(write)
+            name = verdict.journal_entry
             if write.result == WRITTEN:
-                typer.echo(f"  written  {verdict.journal_entry}")
+                typer.echo(f"  written  {name}")
             elif write.result.endswith("; left"):
-                typer.echo(f"  left  {verdict.journal_entry}  {write.result.removesuffix('; left')}")
+                typer.echo(f"  left  {name}  {write.result.removesuffix('; left')}")
+            elif write.result.startswith(f"{NOT_WRITTEN}: "):
+                typer.echo(f"  {NOT_WRITTEN}  {name}  {write.result.removeprefix(f'{NOT_WRITTEN}: ')}")
             else:
-                typer.echo(f"  refused  {verdict.journal_entry}  {write.result}")
-        return writes, half_done(client, writes, field)
-    except FrappeError as exc:
-        _stopped(exc, writes)
+                typer.echo(f"  refused  {name}  {write.result}")
+    except WriteOutcomeUnknownError as exc:
+        typer.echo(
+            f"stopped: the write of {exc.write.verdict.journal_entry} was sent but its answer was lost: {exc.reason}"
+        )
+        unknown = exc.write
+    except (FrappeError, httpx2.TransportError) as exc:
+        typer.echo(f"stopped: {_why_stopped(exc)}")
+    else:
+        return writes, False, None
+    done = [write.verdict.journal_entry for write in writes if write.result == WRITTEN]
+    typer.echo(f"written before it: {', '.join(done) or 'none'}")
+    return writes, True, unknown
+
+
+def _check_entries(client: Client, writes: list[EntryWrite], field: str, site_url: str) -> bool:
+    """Wait for the repost of every written entry and print what it left; True when all are done.
+
+    When the check cannot read the site, each written entry's rows as read
+    before its write are printed instead, so a person can still compare.
+    """
+    done = [write for write in writes if write.result == WRITTEN]
+    if not done:
+        return True
+    try:
+        unfinished = half_done(client, done, field)
+    except (FrappeError, httpx2.TransportError) as exc:
+        typer.echo(f"could not check the written entries: {_site_failure(exc)}")
+        typer.echo("compare each one's ledger rows by hand with these, read before its write:")
+        for write in done:
+            typer.echo(f"  {write.verdict.journal_entry}")
+            _print_rows_before(write)
+        return False
+    if not unfinished:
+        typer.echo("every written entry's ledger rows carry the vendor")
+        return True
+    typer.echo(f"half done: {len(unfinished)}")
+    for write, why in unfinished:
+        typer.echo(f"  half  {write.verdict.journal_entry}  {why}  {_repost_desk(site_url)}")
+        _print_rows_before(write)
+    return False

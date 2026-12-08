@@ -9,6 +9,7 @@ import os
 import pathlib
 import re
 import shutil
+from decimal import Decimal
 
 import httpx2
 import pytest
@@ -22,7 +23,7 @@ from runningtab.mercury.entries import half_done
 from runningtab.mercury.ingest import read_everything
 from tests.conftest import EXAMPLE_BOOKS_DIR, VENDORS_TOML
 from tests.test_mercury_backfill import post_line
-from tests.test_mercury_entries import FIELD, repost, repost_ready, submit
+from tests.test_mercury_entries import FIELD, ListingSite, repost, repost_ready, submit
 from tests.test_mercury_ingest import _Bank, _mercury_for
 from tests.test_mercury_posting import _Site
 from tests.test_mercury_vouchers import rows
@@ -521,7 +522,7 @@ def _ticking(step: float):
     return itertools.count(0.0, step).__next__
 
 
-def _check_repost(monkeypatch: pytest.MonkeyPatch, *, sleep=lambda _s: None, step: float = 1000.0) -> None:
+def _check_repost(monkeypatch: pytest.MonkeyPatch, *, sleep=lambda _s: None, step: float = 10_000.0) -> None:
     """The real `half_done`, with its wait replaced: `sleep` is when ERPNext's repost job would run."""
     monkeypatch.setattr(cli, "half_done", functools.partial(half_done, sleep=sleep, clock=_ticking(step)))
 
@@ -535,7 +536,7 @@ def _entries_world(
     command runs as the administrator, so it stays empty. No repost job runs
     unless a test's `_check_repost` makes one.
     """
-    site, asked = _backfill_world(tmp_path, monkeypatch)
+    site, asked = _backfill_world(tmp_path, monkeypatch, site=ListingSite())
     bank = _Bank()
     monkeypatch.setattr(cli, "MercuryClient", lambda cfg: _mercury_for(bank))
     config = SiteConfig(url="https://x.test", api_key="k", api_secret="s")  # noqa: S106
@@ -682,6 +683,21 @@ def test_backfill_entries_names_a_half_done_entry_with_the_desk_link_and_exits_1
     assert "  written  JE-SET" in result.output
     assert "half done: 1" in result.output
     assert "  half  JE-SET  ledger rows not tagged  https://x.test/app/repost-accounting-ledger" in result.output
+    # A later plan run sees the vendor but cannot re-check amounts, so the
+    # rows as read before the write are printed for a person to compare.
+    for line in _rows_before(site, "JE-SET"):
+        assert line in result.output
+
+
+def _rows_before(site: _Site, entry: str) -> list[str]:
+    """How the command prints an entry's GL rows as read before its write; the fake has not reposted them."""
+    docs = [doc for (doctype, _), doc in site.documents.items() if doctype == "GL Entry" and doc["voucher_no"] == entry]
+    assert len(docs) == 2
+    return [
+        f"      before  {doc['account']}  debit {Decimal(str(doc['debit'] or 0))}  "
+        f"credit {Decimal(str(doc['credit'] or 0))}"
+        for doc in docs
+    ]
 
 
 def test_backfill_entries_apply_asks_first_and_a_no_writes_nothing(
@@ -691,7 +707,7 @@ def test_backfill_entries_apply_asks_first_and_a_no_writes_nothing(
     submit(site, "JE-SET", rows()["txn_card_ai"], "5204", posting_ctx)
     result = runner.invoke(app, ["vendors", "backfill-entries", "--target", "test", "--apply"], input="n\n")
     assert result.exit_code == 1
-    assert "write the vendor on 1 submitted entries?" in result.output
+    assert "write the vendor on 1 submitted entries on https://x.test?" in result.output
     assert "aborted" in result.output
     assert _puts(site) == []
 
@@ -739,6 +755,46 @@ def test_backfill_entries_a_revoked_credential_stops_the_run_in_a_sentence(
     assert result.exit_code == 1
     assert "stopped: the site refused the credential: Not permitted to write Journal Entry" in result.output
     assert "written before it: JE-A" in result.output
+    # Reads still work, so the entry already written is still checked.
+    assert "half done: 1" in result.output
+    assert "  half  JE-A  ledger rows not tagged" in result.output
+    for line in _rows_before(site, "JE-A"):
+        assert line in result.output
+    assert "Traceback" not in result.output
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+
+
+def test_backfill_entries_a_lost_write_that_cannot_be_read_back_stops_and_prints_what_to_compare(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, posting_ctx
+) -> None:
+    site, _, _ = _entries_world(tmp_path, monkeypatch)
+    submit(site, "JE-A", rows()["txn_card_ai"], "5204", posting_ctx)
+    submit(site, "JE-B", rows()["txn_card_ai"], "5204", posting_ctx)
+    before = {entry: _rows_before(site, entry) for entry in ("JE-A", "JE-B")}
+    broken = False
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        # The connection drops on JE-B's write and stays down.
+        nonlocal broken
+        broken = broken or (request.method == "PUT" and request.url.path.endswith("/JE-B"))
+        if broken:
+            site.requests.append(request)
+            raise httpx2.ConnectError("connection reset", request=request)
+        return site.handler(request)
+
+    monkeypatch.setattr(
+        cli, "Client", lambda cfg: Client(cfg, transport=httpx2.MockTransport(handler), retry_delays=())
+    )
+    result = runner.invoke(app, ["vendors", "backfill-entries", "--target", "test", "--apply", "--yes"])
+    assert result.exit_code == 1
+    assert "  written  JE-A" in result.output
+    assert "stopped: the write of JE-B was sent but its answer was lost" in result.output
+    assert "written before it: JE-A" in result.output
+    assert "could not check the written entries: connection reset" in result.output
+    assert "outcome unknown: JE-B" in result.output
+    for entry in ("JE-A", "JE-B"):
+        for line in before[entry]:
+            assert line in result.output
     assert "Traceback" not in result.output
     assert result.exception is None or isinstance(result.exception, SystemExit)
 
