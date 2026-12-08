@@ -405,10 +405,11 @@ def test_load_defaults_returns_strings(tmp_path) -> None:
 # --- the suspense account -------------------------------------------------
 
 
-def _chart_with(tmp_path, expenses: str, assets: str = ""):
+def _chart_with(tmp_path, expenses: str, assets: str = "", liabilities: str = ""):
     """A minimal chart with all five roots, valid defaults, and a chosen expense subtree.
 
-    `assets` is extra lines under the Assets root, after the bank account.
+    `assets` is extra lines under the Assets root, after the bank account;
+    `liabilities` is lines under the Liabilities root.
     """
     defaults = "".join(f"{field} = 2\n" for field in sorted(REQUIRED_DEFAULT_FIELDS))
     return _write(
@@ -417,6 +418,7 @@ def _chart_with(tmp_path, expenses: str, assets: str = ""):
         "  2 Bank                                                       [Bank]\n"
         f"{assets}"
         "3 Liabilities                                                  [root: Liability]\n"
+        f"{liabilities}"
         "4 Income                                                       [root: Income]\n"
         "5 Expenses                                                     [root: Expense]\n"
         f"{expenses}"
@@ -554,11 +556,32 @@ def test_a_chart_with_no_pending_resolution_account_has_none(tmp_path) -> None:
 
 
 def test_the_pending_resolution_tag_shares_a_block_with_an_account_type(tmp_path) -> None:
-    path = _chart_with(tmp_path, _suspense_only(), assets=f"  1143 Disputed [Receivable, {PENDING_RESOLUTION_TAG}]\n")
+    path = _chart_with(tmp_path, _suspense_only(), assets=f"  1143 Disputed [Temporary, {PENDING_RESOLUTION_TAG}]\n")
     (entry,) = [e for e in load_chart_entries(path) if e.account.number == "1143"]
 
     assert entry.pending_resolution
-    assert entry.account.account_type == "Receivable"
+    assert entry.account.account_type == "Temporary"
+
+
+@pytest.mark.parametrize("account_type", ["Receivable", "Payable"])
+def test_pending_resolution_on_a_party_account_is_refused(tmp_path, account_type) -> None:
+    # The drafted Journal Entry carries no party, and ERPNext refuses a
+    # Receivable or Payable line without one, so every sync would stop.
+    path = _chart_with(
+        tmp_path, _suspense_only(), assets=f"  1143 Disputed [{account_type}, {PENDING_RESOLUTION_TAG}]\n"
+    )
+
+    with pytest.raises(ChartError, match=f"account 1143 .*{account_type}.*party"):
+        load_chart(path)
+
+
+def test_pending_resolution_outside_the_asset_root_is_refused(tmp_path) -> None:
+    # A charge the company expects back is money owed to it; tagging a
+    # liability would have the ingest debit a liability.
+    path = _chart_with(tmp_path, _suspense_only(), liabilities=f"  1143 Disputed [{PENDING_RESOLUTION_TAG}]\n")
+
+    with pytest.raises(ChartError, match=r"account 1143 .*root_type 'Liability'.*'Asset'"):
+        load_chart(path)
 
 
 def test_two_pending_resolution_accounts_are_refused(tmp_path) -> None:

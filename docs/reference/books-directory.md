@@ -57,13 +57,11 @@ Accounts with children become groups; accounts without children are postable. Ac
 
 Each root requires a `root:` tag. The chart must have exactly one root for each of `Asset`, `Liability`, `Equity`, `Income`, and `Expense`. Children inherit their root type.
 
-An ERPNext account-type tag, such as `Bank` or `Receivable`, sets the account type. Unknown types are refused. `no-bank-line` omits an account from Mercury category selection for period-end or adjustment journals. `pending-resolution` marks the one account that holds charges the company is contesting, such as fraud, a duplicate, or a service billed after cancellation. A chart has at most one such account; it must be postable and cannot also be `no-bank-line`. The tag has three effects:
+Each tag block permits one root tag, one account-type tag, and one each of `no-bank-line` and `pending-resolution`. An ERPNext account-type tag, such as `Bank` or `Receivable`, sets the account type. Unknown types are refused. `no-bank-line` omits an account from Mercury category selection for period-end or adjustment journals. `pending-resolution` marks the one account that holds charges the company is contesting, such as fraud, a duplicate, or a service billed after cancellation. A chart has at most one such account; it must be postable, cannot also be `no-bank-line`, and must sit under the `Asset` root, because the company is owed the contested money. It cannot carry the `Receivable` or `Payable` account type: the drafted Journal Entry names no party, and ERPNext refuses a line on those accounts without one. The tag has three effects:
 
 - Mercury category management offers the account as a category, visible for card spend and for other transactions, not for reimbursements.
 - Sync drafts the same two-line Journal Entry for a transaction coded to it that it drafts for an expense. A refund coded to it drafts the reverse.
 - `runningtab health` reports the account's contents and age in the `pending resolution, aged` section. Age counts from the last time the account was empty. The section fails when the account has held a balance for more than 90 days, and passes when it is empty.
-
- Each tag block permits one root tag, one account-type tag, and one each of `no-bank-line` and `pending-resolution`.
 
 Lines beginning with `>` add notes to the preceding account. Consecutive note lines join with spaces and supply the chart document’s “What goes here” column. Use bold text and code spans for formatting. Blank lines and lines beginning with `#` are ignored.
 
