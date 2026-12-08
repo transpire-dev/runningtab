@@ -8,10 +8,11 @@ that looks fine and is wrong, and none of them raises anything. This module is
 the thing that looks.
 
 Everything here returns data; `runningtab.cli` prints it and picks the exit code.
-Five of the seven checks run today. Webhook health needs a webhook the ingest has
-not registered, and the cursor check needs the ingest's state on the machine
-running the report; each says so rather than passing vacuously -- a check that
-reports success because it did not run is worse than no check at all.
+Six of the seven checks run today. Webhook health needs a webhook the ingest has
+not registered, so it never runs. The cursor check runs, but needs the ingest's
+state on the machine running the report. Each says so rather than passing
+vacuously -- a check that reports success because it did not run is worse than
+no check at all.
 """
 
 from __future__ import annotations

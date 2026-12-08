@@ -7,6 +7,7 @@ double, the same shape `test_cli.py` uses.
 """
 
 import datetime as dt
+import re
 import shutil
 from typing import Any
 
@@ -343,7 +344,7 @@ def test_a_test_url_outside_the_allowlist_is_reported_not_crashed(wired, monkeyp
 
 def test_a_mercury_response_it_cannot_read_is_reported_not_crashed(wired, monkeypatch) -> None:
     # A 200 carrying something other than the documented shape -- a proxy's
-    # error page, a truncated body. It makes one section ERROR; the other four
+    # error page, a truncated body. It makes one section ERROR; the other five
     # still print, because a report that stops halfway answers nothing.
     wired()
 
@@ -378,13 +379,15 @@ def test_a_suspense_account_the_site_does_not_have_is_an_error(wired) -> None:
 
 def test_a_dispute_inside_the_limit_is_listed_and_exits_zero(wired) -> None:
     # The section ages in local days from today, not from the report's CLOCK.
+    # The CLI reads the date itself, so a run that crosses midnight sees 9 days.
     recent = (dt.date.today() - dt.timedelta(days=8)).isoformat()
     wired(site=FakeSite(pending_gl_rows=[gl_row(recent, 20.0, 0.0)]))
 
     result = runner.invoke(app, ["health", "--target", "test"])
 
     assert result.exit_code == 0, result.output
-    assert "+20.00" in result.output and "8 days" in result.output
+    assert "+20.00" in result.output
+    assert re.search(r"open (8|9) days", result.output)
     assert "JE-0001" in result.output
 
 

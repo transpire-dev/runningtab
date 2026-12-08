@@ -255,7 +255,7 @@ def mercury_token(site: Site, env: MercuryEnv) -> str:
     Every way this can fail is a `SiteCredentialError` carrying the underlying
     message, so a report can print it instead of crashing: `runningtab health` has
     seven sections to print, and a traceback out of the middle of one takes the
-    other four with it. It does not claim to know *why* -- a revoked permission
+    rest of the report with it. It does not claim to know *why* -- a revoked permission
     and a secret nobody has created yet both arrive here, and the API's own
     error says which.
     """
