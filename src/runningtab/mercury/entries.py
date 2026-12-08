@@ -73,11 +73,18 @@ OTHER_COMPANY = "belongs to another company; left"
 NOT_WRITTEN = "not written"
 NOT_WRITTEN_WHEN_READ = "not written when read back"
 DID_NOT_LAND = "the write did not land"
+# What a write is while it is on its way: sent or about to be, answer not yet in.
+OUTCOME_UNKNOWN = "outcome unknown"
+REPOST_QUEUED = "repost still queued"
 # Names per `in` filter. `runningtab.period.documents` uses the same bound;
 # its constant is private to that module, so it is not imported.
 IN_CHUNK = 100
 _ANY_TAG = re.compile(r"<[^>]+>")
+_REFUSED = 400
 _SERVER_ERROR = 500
+# Polls a write never seen on the site is still waited for once every other
+# entry is confirmed: a lost answer that did land shows within a poll or two.
+_NOT_LANDED_POLLS = 2
 
 LINES_NOT_TAGGED = "lines not tagged"
 ROWS_CHANGED = "ledger rows changed"
@@ -423,7 +430,12 @@ def repost_refusals(admin: Ledger, field: str) -> list[str]:
 
 
 def apply_entry_vendors(
-    admin: Ledger, verdicts: Iterable[EntryVerdict], field: str, *, company: str
+    admin: Ledger,
+    verdicts: Iterable[EntryVerdict],
+    field: str,
+    *,
+    company: str,
+    sending: Callable[[EntryWrite], None] | None = None,
 ) -> list[EntryWrite]:
     """Write the vendor on each `SET` entry, and report every verdict with what became of it.
 
@@ -433,18 +445,22 @@ def apply_entry_vendors(
     touched since is refused, not overwritten. ERPNext sees a dimension
     change on a submitted entry and queues the repost of its GL rows itself.
 
-    Before each write Books Closed Through is read again, one Company read per
-    entry: a quarter closed while the run sat at its prompt must not have its
-    ledger rows rewritten. The entry's live GL rows are read next, so
-    `half_done` can prove the repost kept every account and amount.
+    Each entry is read fresh first, and one of another company is left.
+    Then Books Closed Through is read again, one Company read per entry: a
+    quarter closed while the run sat at its prompt must not have its ledger
+    rows rewritten. The entry's live GL rows are read next, so `half_done`
+    can prove the repost kept every account and amount. `sending`, when
+    given, is handed each entry with those rows just before its write goes
+    out, so a caller interrupted mid-write still holds what to compare.
 
     A refusal of one entry is that entry's result and the rest go on; a site
     throttling us or refusing the credential ends the run, since every
     remaining entry would be told the same thing. A failure before the write
-    is sent leaves the entry `not written`. A write whose answer is a 5xx or
-    a dropped connection may still have been committed, so the entry is read
-    back: its lines say whether it was written, and when that read fails too
-    the run stops with `WriteOutcomeUnknownError`.
+    is sent leaves the entry `not written`. A write whose answer is a 5xx, a
+    success that could not be decoded, or a dropped connection may still have
+    been committed, so the entry is read back: its lines say whether it was
+    written, and when that read fails too the run stops with
+    `WriteOutcomeUnknownError`.
     """
     writes: list[EntryWrite] = []
     for verdict in verdicts:
@@ -452,7 +468,7 @@ def apply_entry_vendors(
             writes.append(EntryWrite(verdict, str(verdict.state or verdict.group), ()))
             continue
         try:
-            writes.append(_write_vendor(admin, verdict, field, company))
+            writes.append(_write_vendor(admin, verdict, field, company, sending))
         except RateLimitError, PermissionError_:
             raise
         except TimestampMismatchError:
@@ -464,7 +480,13 @@ def apply_entry_vendors(
     return writes
 
 
-def _write_vendor(admin: Ledger, verdict: EntryVerdict, field: str, company: str) -> EntryWrite:
+def _write_vendor(
+    admin: Ledger,
+    verdict: EntryVerdict,
+    field: str,
+    company: str,
+    sending: Callable[[EntryWrite], None] | None,
+) -> EntryWrite:
     doc = admin.get(JOURNAL_ENTRY, verdict.journal_entry)
     # Before the lock: `company`'s Books Closed Through says nothing about
     # another company's entry.
@@ -479,12 +501,15 @@ def _write_vendor(admin: Ledger, verdict: EntryVerdict, field: str, company: str
         (str(row.get("name") or ""), *_amounts(row)) for row in _entry_ledger_rows(admin, verdict.journal_entry)
     )
     lines = [{**line, field: verdict.supplier} for line in doc.get("accounts") or ()]
+    if sending is not None:
+        sending(EntryWrite(verdict, OUTCOME_UNKNOWN, before))
     try:
         admin.update(JOURNAL_ENTRY, verdict.journal_entry, {"accounts": lines, "modified": verdict.modified})
     except FrappeError as exc:
         # A 4xx is the site refusing this document, and nothing was saved. A
-        # 5xx can come from the proxy after ERPNext committed the save.
-        if exc.status is not None and exc.status < _SERVER_ERROR:
+        # 5xx can come from the proxy after ERPNext committed the save, and a
+        # success whose body could not be decoded is a save that answered.
+        if exc.status is not None and _REFUSED <= exc.status < _SERVER_ERROR:
             raise
         return _read_back(admin, EntryWrite(verdict, WRITTEN, before), field, _server_reason(exc))
     except httpx2.TransportError as exc:
@@ -520,7 +545,7 @@ def _transport_reason(exc: httpx2.TransportError) -> str:
 
 
 def _server_reason(exc: FrappeError) -> str:
-    """A 5xx in one line: often a proxy's HTML page rather than a Frappe message, so tags go and length is capped."""
+    """A 5xx, or a success that could not be decoded, in one line: often HTML, so tags go and length is capped."""
     text = " ".join(_ANY_TAG.sub(" ", exc.message).split())
     return f"HTTP {exc.status}: {text[:120]}" if text else f"HTTP {exc.status}"
 
@@ -530,8 +555,8 @@ def half_done(
     written: Iterable[EntryWrite],
     field: str,
     *,
-    timeout_s: float = 1800.0,
-    poll_s: float = 30.0,
+    timeout_s: float = 300.0,
+    poll_s: float = 10.0,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> list[tuple[EntryWrite, str]]:
@@ -544,24 +569,44 @@ def half_done(
     replaces the rows, so their names change. A write that may still land
     (`may_still_land`) is watched too, and one that never does is reported
     as `DID_NOT_LAND`; any other write that is not `WRITTEN` changed
-    nothing and is not checked.
+    nothing and is not checked. Once every other entry is confirmed, a
+    write still not seen on the site is waited for `_NOT_LANDED_POLLS` more
+    polls, not the whole timeout.
 
-    The default wait outlasts ERPNext's own: v16 runs the repost on the
-    `long` queue with a 1500 s timeout (`repost_accounting_ledger.py`,
-    `_enqueue_repost`). Each poll is two paged lists per `IN_CHUNK`
-    entries, their lines and their GL rows.
+    At the timeout, an entry whose lines carry the vendor and whose rows
+    kept every amount but are not tagged yet is reported as `REPOST_QUEUED`:
+    nothing is known to be wrong, the repost has not run. An entry proven
+    wrong -- rows changed, lines untagged -- keeps what is wrong with it.
+
+    A rehearsal on ERPNext 16 finished the write and its repost in under a
+    minute, so the default wait is five minutes. Each poll is two paged
+    lists per `IN_CHUNK` entries, their lines and their GL rows.
     """
     pending = [write for write in written if write.result == WRITTEN or may_still_land(write)]
     deadline = clock() + timeout_s
+    not_landed_polls = 0
     while pending:
         wrong = _what_is_wrong(admin, pending, field)
         if not wrong:
             return []
+        if all(why.startswith(DID_NOT_LAND) for _, why in wrong):
+            if not_landed_polls >= _NOT_LANDED_POLLS:
+                return wrong
+            not_landed_polls += 1
+        else:
+            not_landed_polls = 0
         if clock() >= deadline:
-            return wrong
+            return [(write, _at_timeout(why, timeout_s)) for write, why in wrong]
         pending = [write for write, _ in wrong]
         sleep(poll_s)
     return []
+
+
+def _at_timeout(why: str, timeout_s: float) -> str:
+    """What to say of an entry still unconfirmed when the wait ran out."""
+    if why == ROWS_NOT_TAGGED:
+        return f"{REPOST_QUEUED} after {timeout_s:.0f} s; run the plan again"
+    return why
 
 
 def _what_is_wrong(admin: Ledger, pending: list[EntryWrite], field: str) -> list[tuple[EntryWrite, str]]:

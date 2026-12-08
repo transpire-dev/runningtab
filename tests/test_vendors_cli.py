@@ -673,7 +673,7 @@ def test_backfill_entries_apply_writes_the_set_entries_and_checks_the_repost(
     assert asked == []
 
 
-def test_backfill_entries_names_a_half_done_entry_with_the_desk_link_and_exits_1(
+def test_backfill_entries_names_an_entry_whose_repost_has_not_run_as_queued_and_exits_1(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, posting_ctx
 ) -> None:
     site, _, _ = _entries_world(tmp_path, monkeypatch)
@@ -681,12 +681,96 @@ def test_backfill_entries_names_a_half_done_entry_with_the_desk_link_and_exits_1
     result = runner.invoke(app, ["vendors", "backfill-entries", "--target", "test", "--apply", "--yes"])
     assert result.exit_code == 1
     assert "  written  JE-SET" in result.output
-    assert "half done: 1" in result.output
-    assert "  half  JE-SET  ledger rows not tagged  https://x.test/app/repost-accounting-ledger" in result.output
+    assert "repost still queued: 1" in result.output
+    assert "  queued  JE-SET  repost still queued after 300 s; run the plan again" in result.output
+    assert "half done" not in result.output
     # A later plan run sees the vendor but cannot re-check amounts, so the
     # rows as read before the write are printed for a person to compare.
     for line in _rows_before(site, "JE-SET"):
         assert line in result.output
+
+
+def test_backfill_entries_names_an_entry_the_repost_changed_with_the_desk_link_and_exits_1(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, posting_ctx
+) -> None:
+    site, _, _ = _entries_world(tmp_path, monkeypatch)
+    _check_repost(monkeypatch, sleep=lambda _s: repost(site, "JE-SET", drift=1.0), step=1.0)
+    submit(site, "JE-SET", rows()["txn_card_ai"], "5204", posting_ctx)
+    before = _rows_before(site, "JE-SET")
+    result = runner.invoke(app, ["vendors", "backfill-entries", "--target", "test", "--apply", "--yes"])
+    assert result.exit_code == 1
+    assert "half done: 1" in result.output
+    assert "  half  JE-SET  ledger rows changed  https://x.test/app/repost-accounting-ledger" in result.output
+    assert "queued" not in result.output
+    for line in before:
+        assert line in result.output
+
+
+def test_backfill_entries_prints_each_entrys_rows_with_its_written_line(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, posting_ctx
+) -> None:
+    # On screen as soon as the entry is written, whatever happens next.
+    site, _, _ = _entries_world(tmp_path, monkeypatch)
+    _check_repost(monkeypatch, sleep=lambda _s: repost(site, "JE-SET"), step=1.0)
+    submit(site, "JE-SET", rows()["txn_card_ai"], "5204", posting_ctx)
+    before = _rows_before(site, "JE-SET")
+    result = runner.invoke(app, ["vendors", "backfill-entries", "--target", "test", "--apply", "--yes"])
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    written_at = lines.index("  written  JE-SET")
+    assert sorted(lines[written_at + 1 : written_at + 3]) == sorted(before)
+
+
+@pytest.mark.parametrize(("extra", "waited"), [((), 300.0), (("--wait", "45"), 45.0)])
+def test_backfill_entries_wait_sets_how_long_the_repost_is_waited_for(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, posting_ctx, extra: tuple[str, ...], waited: float
+) -> None:
+    site, _, _ = _entries_world(tmp_path, monkeypatch)
+    waits: list[float] = []
+
+    def recording(*args, timeout_s: float, **kwargs):
+        waits.append(timeout_s)
+        return half_done(*args, timeout_s=timeout_s, sleep=lambda _s: None, clock=_ticking(10_000.0), **kwargs)
+
+    monkeypatch.setattr(cli, "half_done", recording)
+    submit(site, "JE-SET", rows()["txn_card_ai"], "5204", posting_ctx)
+    result = runner.invoke(app, ["vendors", "backfill-entries", "--target", "test", "--apply", "--yes", *extra])
+    assert result.exit_code == 1
+    assert waits == [waited]
+    assert f"repost still queued after {waited:.0f} s; run the plan again" in result.output
+
+
+@pytest.mark.parametrize("sent", [False, True], ids=["before the write", "while the write is out"])
+def test_backfill_entries_ctrl_c_during_the_writes_names_the_entry_in_flight(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, posting_ctx, sent: bool
+) -> None:
+    site, _, _ = _entries_world(tmp_path, monkeypatch)
+    submit(site, "JE-A", rows()["txn_card_ai"], "5204", posting_ctx)
+    submit(site, "JE-B", rows()["txn_card_ai"], "5204", posting_ctx)
+    before = {entry: _rows_before(site, entry) for entry in ("JE-A", "JE-B")}
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        path = request.url.path.replace("%20", " ")
+        if sent and request.method == "PUT" and path.endswith("/JE-B"):
+            raise KeyboardInterrupt
+        if not sent and request.method == "GET" and path.endswith("/Journal Entry/JE-B"):
+            raise KeyboardInterrupt
+        return site.handler(request)
+
+    monkeypatch.setattr(cli, "Client", lambda cfg: Client(cfg, transport=httpx2.MockTransport(handler)))
+    result = runner.invoke(app, ["vendors", "backfill-entries", "--target", "test", "--apply", "--yes"])
+    # Typer ends an interrupted command with exit code 130.
+    assert result.exit_code == 130
+    assert "  written  JE-A" in result.output
+    for line in before["JE-A"]:
+        assert line in result.output
+    if sent:
+        assert "interrupted: outcome unknown for JE-B; its ledger rows as read before the write:" in result.output
+        for line in before["JE-B"]:
+            assert line in result.output
+    else:
+        assert "interrupted: JE-B was not written; nothing had been sent for it" in result.output
+    assert "written before it, not checked: JE-A; run the plan again" in result.output
 
 
 def _rows_before(site: _Site, entry: str) -> list[str]:
@@ -756,8 +840,8 @@ def test_backfill_entries_a_revoked_credential_stops_the_run_in_a_sentence(
     assert "stopped: the site refused the credential: Not permitted to write Journal Entry" in result.output
     assert "written before it: JE-A" in result.output
     # Reads still work, so the entry already written is still checked.
-    assert "half done: 1" in result.output
-    assert "  half  JE-A  ledger rows not tagged" in result.output
+    assert "repost still queued: 1" in result.output
+    assert "  queued  JE-A  repost still queued after 300 s; run the plan again" in result.output
     for line in _rows_before(site, "JE-A"):
         assert line in result.output
     assert "Traceback" not in result.output

@@ -29,6 +29,7 @@ from runningtab.mercury.entries import (
     apply_entry_vendors,
     classify_entries,
     half_done,
+    may_still_land,
     repost_refusals,
 )
 from runningtab.mercury.models import Transaction
@@ -890,12 +891,13 @@ def written(posting_ctx, ledger, site) -> list[EntryWrite]:
     return writes
 
 
-def test_half_done_names_entries_whose_ledger_rows_lack_the_vendor(posting_ctx, ledger, site) -> None:
+def test_half_done_names_an_entry_whose_repost_has_not_run_as_still_queued(posting_ctx, ledger, site) -> None:
     writes = written(posting_ctx, ledger, site)
-    # No repost ran: the lines carry the vendor, the GL rows do not.
+    # No repost ran: the lines carry the vendor, the GL rows do not. Nothing
+    # is known to be wrong, so it is queued, not half done.
     slept: list[float] = []
     result = half_done(ledger, writes, FIELD, sleep=slept.append, clock=ticking(10_000.0))
-    assert result == [(writes[0], "ledger rows not tagged")]
+    assert result == [(writes[0], "repost still queued after 300 s; run the plan again")]
     assert slept == []
 
 
@@ -954,13 +956,12 @@ def test_half_done_checks_only_entries_that_were_written(posting_ctx, ledger, si
     assert site.requests == []
 
 
-def test_half_done_waits_longer_than_erpnexts_own_repost_job() -> None:
-    # ERPNext v16 enqueues the repost on the `long` queue with a 1500 s
-    # timeout (repost_accounting_ledger.py, `_enqueue_repost`); a shorter wait
-    # would report healthy reposts as half done.
+def test_half_done_waits_five_minutes_and_polls_every_ten_seconds() -> None:
+    # A rehearsal on ERPNext 16 wrote an entry and finished its repost in 44 s;
+    # `--wait` lengthens the wait for a busy site.
     parameters = inspect.signature(half_done).parameters
-    assert parameters["timeout_s"].default == 1800.0
-    assert parameters["poll_s"].default == 30.0
+    assert parameters["timeout_s"].default == 300.0
+    assert parameters["poll_s"].default == 10.0
 
 
 def document_gets(site: _Site) -> list[httpx2.Request]:
@@ -1017,7 +1018,9 @@ def test_the_check_reads_a_large_backfill_in_chunks_and_checks_every_entry(posti
     ]
     site.requests.clear()
     result = half_done(ledger, writes, FIELD, sleep=lambda _s: None, clock=ticking(10_000.0))
-    assert [(write.verdict.journal_entry, why) for write, why in result] == [(names[-1], "ledger rows not tagged")]
+    assert [(write.verdict.journal_entry, why) for write, why in result] == [
+        (names[-1], "repost still queued after 300 s; run the plan again")
+    ]
     for doctype, column in ((JOURNAL_ENTRY, "name"), (GL_ENTRY, "voucher_no")):
         asked = [
             next(f[2] for f in json.loads(r.url.params["filters"]) if f[0] == column and f[1] == "in")
@@ -1058,7 +1061,7 @@ def test_a_write_that_commits_then_answers_502_is_written_and_checked(posting_ct
         assert write.result == "written"
         assert len(write.ledger_before) == 2
         assert half_done(ledger, [write], FIELD, sleep=lambda _s: None, clock=ticking(10_000.0)) == [
-            (write, "ledger rows not tagged")
+            (write, "repost still queued after 300 s; run the plan again")
         ]
         repost(site, "JE-1")
         assert half_done(ledger, [write], FIELD, sleep=lambda _s: None, clock=ticking(10_000.0)) == []
@@ -1081,6 +1084,52 @@ def test_a_write_not_seen_when_read_back_keeps_its_snapshot_and_is_checked(posti
         assert half_done(ledger, [write], FIELD, sleep=lambda _s: None, clock=ticking(10_000.0)) == [
             (write, "the write did not land: lines carry no vendor")
         ]
+
+
+@pytest.mark.parametrize("lands", [True, False], ids=["it landed", "it did not"])
+def test_a_success_that_cannot_be_decoded_is_read_back_not_taken_as_a_refusal(posting_ctx, site, lands: bool) -> None:
+    lock_company(site)
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
+
+    def garbled(request: httpx2.Request) -> httpx2.Response:
+        if lands:
+            site.handler(request)
+        return httpx2.Response(200, text="<html>saved</html>")
+
+    with Client(SITE, transport=httpx2.MockTransport(answering(site, garbled)), retry_delays=()) as ledger:
+        (write,) = apply(ledger, classify(ledger))
+    assert len(write.ledger_before) == 2
+    if lands:
+        assert write.result == "written"
+    else:
+        assert write.result.startswith("not written when read back: HTTP 200")
+        assert may_still_land(write)
+
+
+def test_a_write_not_seen_stops_being_waited_for_two_polls_after_the_rest_are_confirmed(posting_ctx, site) -> None:
+    lock_company(site)
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
+    submit(site, "JE-2", rows()["txn_card_saas"], "5204", posting_ctx)
+
+    def one_lost(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path.endswith("/JE-2"):
+            return bad_gateway()
+        return site.handler(request)
+
+    with Client(SITE, transport=httpx2.MockTransport(answering(site, one_lost)), retry_delays=()) as ledger:
+        writes = apply(ledger, classify(ledger))
+        assert [write.result.split(":")[0] for write in writes] == ["written", "not written when read back"]
+        slept: list[float] = []
+
+        def reposts_on_first_poll(seconds: float) -> None:
+            slept.append(seconds)
+            repost(site, "JE-1")
+
+        # The clock never runs out: only the two polls end the wait.
+        result = half_done(ledger, writes, FIELD, sleep=reposts_on_first_poll, clock=ticking(0.0))
+    assert result == [(writes[1], "the write did not land: lines carry no vendor")]
+    # One poll for JE-1's repost, then two more for JE-2 alone.
+    assert slept == [10.0, 10.0, 10.0]
 
 
 def test_a_write_that_lands_during_the_wait_is_verified(posting_ctx, site) -> None:
