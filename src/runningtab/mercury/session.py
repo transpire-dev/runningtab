@@ -125,7 +125,7 @@ class _Reader:
         who = "reader" if self.profile is Profile.READER else "books bot"
         return (
             f"the {who} may not read {party_type}: its role is granted read on {_GRANTED_PARTY_TYPE} only, "
-            f"so a [people] party of type {party_type} needs a read grant added to runningtab's access policy"
+            f"so a `[[person]]` party of type {party_type} needs a read grant added to runningtab's access policy"
         )
 
 

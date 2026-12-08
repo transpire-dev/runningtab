@@ -306,7 +306,7 @@ class Gap(enum.StrEnum):
     CARD_NAME = "card name not listed"
     MEMO_NAME = "reimbursement name not listed"
     MEMO_UNREADABLE = "reimbursement memo names no merchant"
-    PERSON = "person not in [people]"
+    PERSON = "no `[[person]]` table for this id"
 
 
 @dataclasses.dataclass(frozen=True)
