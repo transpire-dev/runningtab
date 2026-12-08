@@ -80,15 +80,26 @@ Then run both backfills: `runningtab vendors backfill-bank` fills the party on e
 runningtab health --target books
 ```
 
-Health reads only and prints seven sections:
+Health reads only and prints seven sections, or eight when the books directory has a `vendors.toml`:
 
 - `balance invariant`: Checks account transaction totals against Mercury balances.
 - `uncoded spend, aged`: Fails when uncoded, settled, non-transfer rows exceed 14 days.
+- `spend without a vendor, aged`: Only with a `vendors.toml`. Lists card charges and reimbursements whose ledger entry does not carry its vendor, and fails when an item is older than 14 days. It sits after `uncoded spend, aged`.
 - `suspense contents`: Reports the contents and age of suspense account `5299`.
 - `pending resolution, aged`: Reports the contents and age of the account the chart tags `pending-resolution`. Fails when the account has held a balance for over 90 days.
 - `webhook subscription health`: Currently unavailable because the check is not built.
 - `event cursor age`: Fails when the last full sync exceeds seven days or state contains no cursor.
 - `closed periods`: Checks close status and compares rebuilt quarter files with stored packages.
+
+Each item in `spend without a vendor, aged` names its fix:
+
+- A name `vendors.toml` does not list: add it to the file. The item clears once the name is listed and the entry carries the vendor.
+- An entry submitted without its vendor: run the `vendors backfill-entries` command. Listing the name later does not clear it; only tagging the entry does.
+- An entry whose lines carry the vendor but whose ledger rows do not: the repost did not finish. Check ERPNext's Repost Accounting Ledger page.
+- An entry that names a different vendor, or traces to transactions naming different vendors: a person decides which.
+- An untagged entry dated in a closed period: it waits for the reopen procedure.
+
+An item ages from its oldest transaction. A site without the vendor dimension reports an error that names `runningtab vendors install-dimension`, and a malformed `vendors.toml` reports one that names the file. A books directory with no `vendors.toml` has no such section and is unchanged.
 
 Because webhook health is unavailable, `--strict` always exits `1`.
 

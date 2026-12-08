@@ -83,6 +83,7 @@ from runningtab.mercury.categories import (
     plan_categories,
 )
 from runningtab.mercury.client import BASE_URLS, MercuryClient, MercuryEnv, MercuryError
+from runningtab.mercury.entries import EntryVerdict, classify_entries
 from runningtab.mercury.ingest import IngestReport, read_everything, run_snapshot, run_sync
 from runningtab.mercury.mapping import MappingError, load_mapping
 from runningtab.mercury.posting import (
@@ -1048,6 +1049,38 @@ def _pending_resolution_check(books: Books, target: Target, company: str | None)
         return health.pending_resolution_contents(client, resolved, account, dt.date.today())
 
 
+def _untagged_check(
+    books: Books, target: Target, company: str | None, bank: list[health.AccountLedger], now: dt.datetime
+) -> health.Check:
+    """Spend whose ledger entry carries no vendor, read as the reader.
+
+    A site without the vendor dimension is answered before any entry is read:
+    the section is an error then, and the entries cannot say anything about it.
+    """
+    vendors = _books_vendors_or_raise(books)
+    with Client(site_config(books.site, target, readonly=True)) as client:
+        site = read_vendor_site(client, vendors)
+        verdicts: list[EntryVerdict] = []
+        if site.dimension_field is not None:
+            resolved = company or coa.sole_company(client)
+            verdicts = classify_entries(
+                client,
+                [t for ledger in bank for t in ledger.transactions],
+                site,
+                read_lock(client, resolved),
+                own_account_ids=[ledger.account_id for ledger in bank],
+            )
+    return health.untagged_spend(bank, site, verdicts, now)
+
+
+def _books_vendors_or_raise(books: Books) -> Vendors:
+    """The vocabulary, letting `VendorsError` reach `health.guarded` so a bad file is one section's error."""
+    vendors = load_vendors(books.vendors_path)
+    if vendors is None:
+        raise VendorsError(f"no vendors.toml in {books.directory}")
+    return vendors
+
+
 @app.command("health")
 def health_report(
     ctx: typer.Context,
@@ -1075,7 +1108,8 @@ def health_report(
 ) -> None:
     """Say whether the books are actually current, and exit non-zero when they are not.
 
-    Seven sections. Webhook health is not available until a webhook is
+    Seven sections, eight when the books directory has a `vendors.toml`: the
+    eighth lists spend whose ledger entry carries no vendor. Webhook health is not available until a webhook is
     registered, and the cursor check is not available on a machine with no
     ingest state; both report that rather than passing vacuously -- a green
     report from a check that never ran is the failure mode this command exists
@@ -1094,6 +1128,16 @@ def health_report(
     # read that raised is not kept, so the second check reports its own error.
     bank = functools.cache(lambda: _bank_ledgers(books, target))
     now = _now()
+    # The vendor section exists only for books that keep a vendors.toml.
+    untagged = (
+        health.guarded(
+            "untagged-spend",
+            "spend without a vendor, aged",
+            lambda: _untagged_check(books, target, company, bank(), now),
+        )
+        if books.vendors_path.exists()
+        else None
+    )
     checks = health.report(
         health.guarded("balance-invariant", "balance invariant", lambda: health.check_balance_invariant(bank())),
         health.guarded("uncoded-spend", "uncoded spend, aged", lambda: health.uncoded_spend(bank(), now)),
@@ -1109,6 +1153,7 @@ def health_report(
             "closed periods",
             lambda: closed_periods_check(_period_status_report(books, target, company, mercury_mapping)),
         ),
+        untagged,
     )
     for line in health.render(checks):
         typer.echo(line)

@@ -1,4 +1,4 @@
-"""Whether the books are actually current: seven checks and one exit code.
+"""Whether the books are actually current: seven checks (eight with a vendors.toml) and one exit code.
 
 The books integration's likeliest failure is not a crash, it is silence -- a
 webhook Mercury disabled after repeated delivery failures, a cursor that
@@ -36,6 +36,7 @@ from icedcoffee_sync.frappe.errors import FrappeError
 from runningtab.chart import ChartError
 from runningtab.coa import NoSoleCompanyError
 from runningtab.mercury.client import MercuryError
+from runningtab.mercury.entries import EntryGroup, EntryState, EntryVerdict
 from runningtab.mercury.ingest import BalanceCheck, uncoded_ages
 from runningtab.mercury.ingest import reconcile as account_balance
 from runningtab.mercury.mapping import MappingError
@@ -43,6 +44,7 @@ from runningtab.mercury.models import Account, CreditAccount, Status, Transactio
 from runningtab.mercury.state import RETENTION, Cursor
 from runningtab.period import PeriodError
 from runningtab.site import SiteCredentialError
+from runningtab.vendors import VendorsError, VendorSite, unlisted
 
 # The statuses whose effect on `currentBalance` has actually been measured:
 # `sent` counts toward it, `pending` and `failed` do not, on two sandbox
@@ -597,6 +599,114 @@ def uncoded_spend(ledgers: Sequence[AccountLedger], now: dt.datetime, *, limit_d
     )
 
 
+_UNTAGGED_KEY = "untagged-spend"
+_UNTAGGED_TITLE = "spend without a vendor, aged"
+
+
+def untagged_spend(
+    ledgers: Sequence[AccountLedger],
+    site: VendorSite,
+    verdicts: Sequence[EntryVerdict],
+    now: dt.datetime,
+    *,
+    limit_days: int = UNCODED_LIMIT_DAYS,
+) -> Check:
+    """Spend whose ledger entry carries no vendor, aged by its oldest transaction.
+
+    Health measures coverage: does the ledger carry the vendor. An item is
+    a name `vendors.toml` does not list, or a submitted entry that does not
+    carry its vendor in both its lines and the ledger. Listing a name later
+    does not clear an entry submitted blank; only tagging the entry does, so
+    a vendor report cannot stay silently short. A tagged entry in a closed
+    period is `SAME`, and no item.
+
+    An entry a person must decide (`NEEDS_PERSON`) is an item only when it
+    traces to a transaction no unlisted name already counts, so one row is
+    never reported twice. An untraced entry is not known to be spend and
+    stays out; the backfill plan names it.
+    """
+    if site.dimension_field is None:
+        return Check(
+            key=_UNTAGGED_KEY,
+            title=_UNTAGGED_TITLE,
+            outcome=Outcome.ERROR,
+            summary="the site has no vendor dimension; run `runningtab vendors install-dimension` as an administrator",
+        )
+    transactions = {t.id: t for ledger in ledgers for t in ledger.transactions}
+    items: list[tuple[int, str]] = []
+
+    gaps = unlisted(transactions.values(), site.vendors, now, own_account_ids=[ledger.account_id for ledger in ledgers])
+    counted = {transaction_id for gap in gaps for transaction_id in gap.transaction_ids}
+    for gap in gaps:
+        named = f"  id {gap.counterparty_id}" if gap.counterparty_id is not None else ""
+        items.append((gap.oldest_days, f"{gap.gap}: {gap.name}{named} ({len(gap.transaction_ids)} rows)"))
+
+    for verdict in verdicts:
+        text = _entry_item(verdict, counted)
+        if text is not None:
+            items.append((_entry_age(verdict, transactions, now), text))
+
+    if not items:
+        return Check(
+            key=_UNTAGGED_KEY,
+            title=_UNTAGGED_TITLE,
+            outcome=Outcome.PASS,
+            summary="every card charge and reimbursement carries its vendor",
+        )
+    items.sort(key=lambda item: -item[0])
+    detail = tuple(f"  {text}  {age}d" for age, text in items)
+    late = sum(1 for age, _ in items if age > limit_days)
+    if not late:
+        noun = "item" if len(items) == 1 else "items"
+        return Check(
+            key=_UNTAGGED_KEY,
+            title=_UNTAGGED_TITLE,
+            outcome=Outcome.PASS,
+            summary=f"{len(items)} {noun}, none older than {_days(limit_days)}",
+            detail=detail,
+        )
+    return Check(
+        key=_UNTAGGED_KEY,
+        title=_UNTAGGED_TITLE,
+        outcome=Outcome.FAIL,
+        summary=f"{late} of {len(items)} items are older than {_days(limit_days)}",
+        detail=detail,
+    )
+
+
+def _entry_item(verdict: EntryVerdict, counted: set[str]) -> str | None:
+    """The item line for a submitted entry, or None when the entry is no item."""
+    entry, supplier = verdict.journal_entry, verdict.supplier
+    if verdict.group is EntryGroup.VENDOR:
+        match verdict.state:
+            case EntryState.SET:
+                return f"{entry} submitted without its vendor {supplier}; run runningtab vendors backfill-entries"
+            case EntryState.HALF:
+                return (
+                    f"{entry} has its vendor {supplier} on its lines but not in the ledger; "
+                    "the repost did not finish (see /app/repost-accounting-ledger)"
+                )
+            case EntryState.OTHER:
+                return f"{entry} names another vendor than {supplier}; a person decides which"
+            case EntryState.CLOSED:
+                return (
+                    f"{entry} submitted without its vendor {supplier}, in a closed period; "
+                    "waits for the reopen procedure"
+                )
+        return None
+    if verdict.group is EntryGroup.NEEDS_PERSON and set(verdict.transaction_ids) - counted:
+        return f"{entry} needs a person: {verdict.reason}"
+    return None
+
+
+def _entry_age(verdict: EntryVerdict, transactions: dict[str, Transaction], now: dt.datetime) -> int:
+    """Days since the entry's oldest transaction posted, or since the entry's own date when none is on hand."""
+    ages = [(now - (t.posted_at or t.created_at)).days for i in verdict.transaction_ids if (t := transactions.get(i))]
+    if ages:
+        return max(ages)
+    return (now.date() - verdict.posting_date).days
+
+
 def event_cursor_age(cursor: Cursor | None, now: dt.datetime, *, limit_days: int = CURSOR_LIMIT_DAYS) -> Check:
     """How long since the ingest last caught up with Mercury's event log.
 
@@ -696,6 +806,7 @@ def guarded(key: str, title: str, run: Callable[[], Check]) -> Check:
         PeriodError,
         ChartError,
         MappingError,
+        VendorsError,
         tomllib.TOMLDecodeError,
         GoogleAPIError,
         # ADC expiring or missing (constructing the record bucket client, or a
@@ -795,9 +906,19 @@ def pending_resolution_contents(client: Any, company: str, account: str, as_of: 
 
 
 def report(
-    balance: Check, uncoded: Check, suspense: Check, pending: Check, cursor: Check, closed_periods: Check
+    balance: Check,
+    uncoded: Check,
+    suspense: Check,
+    pending: Check,
+    cursor: Check,
+    closed_periods: Check,
+    untagged: Check | None = None,
 ) -> list[Check]:
     """The seven sections, in the one order the report ever prints them.
+
+    A books directory with a `vendors.toml` adds an eighth, `untagged`, right
+    after `uncoded`; without one the section is absent, not "not available",
+    so `--strict` does not count a feature the books never use.
 
     Assembled here rather than in the CLI so that "all seven, always, in this
     order" is a property of the report and not of one call site. Arithmetic
@@ -807,6 +928,7 @@ def report(
     return [
         balance,
         uncoded,
+        *([untagged] if untagged is not None else []),
         suspense,
         pending,
         webhook_subscription_placeholder(),
