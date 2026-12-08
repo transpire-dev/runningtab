@@ -139,6 +139,9 @@ def _parse_vendors_table(vendors: Any, problems: list[str]) -> tuple[tuple[str, 
         return (), cards, memos
     for name, entry in vendors.items():
         where = f"vendors.{name}"
+        if not name.strip():
+            problems.append(f"{where}: a vendor name must not be empty")
+            continue
         if _normalise(name) in seen_names:
             problems.append(f"{where}: {seen_names[_normalise(name)]} and {name} are one vendor")
             continue
@@ -215,6 +218,10 @@ def unlisted(
 ) -> list[Unlisted]:
     """Spend `vendors` does not name, grouped by what to paste into the file, oldest first.
 
+    A card row of either sign counts: a refund from a vendor offsets its
+    charge in that vendor's total, so it needs the vendor named just as the
+    charge does. A reimbursement counts only when money went out.
+
     A reimbursement can yield both a memo gap and a person gap: the file may
     know the merchant but not who was repaid, or the reverse.
     """
@@ -231,8 +238,9 @@ def unlisted(
     for transaction in transactions:
         if (
             not transaction.is_postable
-            or transaction.amount >= 0
+            or transaction.amount == 0
             or transaction.kind not in (CARD_KIND, REIMBURSEMENT_KIND)
+            or (transaction.kind == REIMBURSEMENT_KIND and transaction.amount > 0)
             or is_internal_transfer(transaction, own)
         ):
             continue

@@ -89,6 +89,8 @@ def test_a_file_on_disk_is_read(tmp_path):
         ('[vendors.A]\ncards=["x"]', "vendors.A.cards: unknown key"),
         ('[people]\nx={party_type="Shareholder"}', "people.x.party: missing"),
         ("[vendors.A]\n[vendors.a]", "A and a are one vendor"),
+        ('[vendors.""]', "vendors.: a vendor name must not be empty"),
+        ('[vendors." "]', "a vendor name must not be empty"),
     ],
 )
 def test_a_file_that_lists_something_twice_or_wrongly_is_refused(text, words):
@@ -107,13 +109,13 @@ def test_unlisted_names_each_gap_with_what_to_paste():
     zed = reimbursement("Reimbursement for expense at Zed", id="txn_zed")
     paid_back = reimbursement("Paid back", id="txn_paid_back")
     pending = dataclasses.replace(ai, id="txn_pending", status=Status.PENDING)
-    refund = dataclasses.replace(ai, id="txn_refund", amount=-ai.amount)
-    found = unlisted([saas, ai, zed, paid_back, pending, refund, *rows().values()], vendors, NOW, own_account_ids=OWN)
+    others = [row for row in rows().values() if row.id not in {saas.id, ai.id}]
+    found = unlisted([saas, ai, zed, paid_back, pending, *others], vendors, NOW, own_account_ids=OWN)
 
     by_gap = {(item.gap, item.name): item for item in found}
     ai_age = (NOW - (ai.posted_at or ai.created_at)).days
     assert by_gap[(Gap.CARD_NAME, "JetBrains")] == Unlisted(
-        Gap.CARD_NAME, "JetBrains", "cp_jetbrains", ("txn_card_ai", "txn_card_ai"), ai_age
+        Gap.CARD_NAME, "JetBrains", "cp_jetbrains", ("txn_card_ai",), ai_age
     )
     assert by_gap[(Gap.MEMO_NAME, "Zed")] == Unlisted(Gap.MEMO_NAME, "Zed", None, ("txn_zed",), ai_age)
     assert by_gap[(Gap.MEMO_UNREADABLE, "Paid back")].transaction_ids == ("txn_paid_back",)
@@ -122,7 +124,7 @@ def test_unlisted_names_each_gap_with_what_to_paste():
 
     named = {transaction_id for item in found for transaction_id in item.transaction_ids}
     assert "txn_card_saas" not in named
-    assert not {"txn_pending", "txn_refund"} & named
+    assert "txn_pending" not in named
     assert [item.oldest_days for item in found] == sorted((item.oldest_days for item in found), reverse=True)
 
 
@@ -130,3 +132,12 @@ def test_a_listed_reimbursement_is_not_a_gap():
     vendors = example_vendors()
     row = reimbursement("Reimbursement for expense at JetBrains s.r.o.")
     assert unlisted([row], vendors, NOW, own_account_ids=OWN) == []
+
+
+def test_a_card_refund_from_an_unlisted_vendor_is_a_gap_but_a_positive_reimbursement_is_not():
+    ai = rows()["txn_card_ai"]
+    refund = dataclasses.replace(ai, id="txn_refund", amount=-ai.amount)
+    repaid = reimbursement("Reimbursement for expense at Zed", id="txn_repaid", amount=-ai.amount)
+    vendors = parse_vendors("", source="vendors.toml")
+    found = unlisted([refund, repaid], vendors, NOW, own_account_ids=OWN)
+    assert [(item.gap, item.transaction_ids) for item in found] == [(Gap.CARD_NAME, ("txn_refund",))]
