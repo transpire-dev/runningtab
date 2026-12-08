@@ -15,7 +15,6 @@ import inspect
 import itertools
 import json
 from decimal import Decimal
-from typing import Any
 
 import httpx2
 import pytest
@@ -47,45 +46,9 @@ GL_ENTRY = "GL Entry"
 FIELD = "vendor"
 
 
-class ListingSite(_Site):
-    """`_Site`, also answering the list shapes `half_done` sends: an `in` filter, and aliased child fields.
-
-    Frappe's v2 list returns one row per child row when a field names a child
-    table (`accounts.name as line`), and a field `a as b` comes back as `b`.
-    Any other list goes to `_Site` unchanged.
-    """
-
-    def _list(self, request: httpx2.Request, doctype: str) -> httpx2.Response:
-        filters = json.loads(request.url.params.get("filters", "[]"))
-        fields = json.loads(request.url.params.get("fields", '["name"]'))
-        if not any(f[1] == "in" for f in filters) and not any(" as " in f for f in fields):
-            return super()._list(request, doctype)
-        sources = [field.partition(" as ") for field in fields]
-        child_table = next((source.partition(".")[0] for source, _, _ in sources if "." in source), None)
-        rows = []
-        for (doctype_, name), doc in self.documents.items():
-            record: dict[str, Any] = {"name": name, **doc}
-            if doctype_ != doctype or not all(_holds(record.get(k), op, v) for k, op, v in filters):
-                continue
-            children: list[dict[str, Any]] = (record.get(child_table) or []) if child_table else [{}]
-            for child in children:
-                rows.append({
-                    alias or source: child.get(source.partition(".")[2]) if "." in source else record.get(source)
-                    for source, _, alias in sources
-                })
-        start = int(request.url.params.get("start", 0))
-        limit = request.url.params.get("limit")
-        page = rows[start:] if limit is None else rows[start : start + int(limit)]
-        return httpx2.Response(200, json={"data": page})
-
-
-def _holds(value, op: str, wanted) -> bool:
-    return value in wanted if op == "in" else value == wanted
-
-
 @pytest.fixture
 def site() -> _Site:
-    return ListingSite()
+    return _Site()
 
 
 @pytest.fixture
@@ -884,6 +847,15 @@ def test_each_poll_costs_two_lists_however_many_entries_are_pending(posting_ctx,
     assert half_done(ledger, writes, FIELD, sleep=sleep, clock=ticking(1.0)) == []
     assert document_gets(site) == []
     assert len(site.requests) == 2 * (len(polls) + 1) == 6
+    # The lines read pages in the order the classification pages them: by the
+    # entry, then each line's position, so one entry's lines cannot reorder
+    # across a page boundary.
+    joined = {
+        r.url.params["order_by"]
+        for r in site.requests
+        if any("." in field for field in json.loads(r.url.params["fields"]))
+    }
+    assert joined == {"name asc, accounts.idx asc"}
 
 
 # --- a write whose outcome is unknown ---------------------------------------

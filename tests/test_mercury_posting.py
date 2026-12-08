@@ -100,7 +100,7 @@ def _field_expression(field: str) -> str:
 class _Site:
     """A tiny stand-in ERPNext, addressed through the real client.
 
-    It stores documents by name, answers list filters by equality, and returns
+    It stores documents by name, answers list filters by equality or `in`, and returns
     exactly the `fields` a request asked for -- which matters, because code
     that reads a field it forgot to select sees `None` and concludes the
     document is wrong. Nothing here is asserted about; the assertions are on
@@ -203,12 +203,17 @@ class _Site:
     def _list(self, request: httpx2.Request, doctype: str) -> httpx2.Response:
         filters = json.loads(request.url.params.get("filters", "[]"))
         fields = json.loads(request.url.params.get("fields", '["name"]'))
-        wanted = {f[0]: f[2] for f in filters}
+        wanted = {f[0]: f[2] for f in filters if f[1] != "in"}
+        # An `in` filter matches any of its values; on `name` it is the
+        # document's own name, which is the key here rather than a field.
+        among = {f[0]: f[2] for f in filters if f[1] == "in"}
         order_by = request.url.params.get("order_by", "")
         rows = []
         joined: list[tuple[list[Any], dict[str, Any]]] = []
         for (dt_, name), doc in self.documents.items():
             if dt_ != doctype or not all(doc.get(k) == v for k, v in wanted.items()):
+                continue
+            if not all((name if k == "name" else doc.get(k)) in values for k, values in among.items()):
                 continue
             if any("." in _field_expression(field) for field in fields):
                 joined.extend(self._joined_rows(name, doc, fields, order_by))
