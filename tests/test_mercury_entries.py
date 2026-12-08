@@ -65,11 +65,13 @@ def submit(
     ledger_vendors: tuple[str | None, str | None] | None = None,
     linked: bool = True,
     docstatus: int = 1,
+    with_ledger_rows: bool = True,
 ) -> None:
     """A Journal Entry a person submitted, and the GL rows ERPNext made from its lines.
 
     `vendors` is what each line carries; `ledger_vendors` what each GL row
     carries, the lines' values unless a repost is told to have failed.
+    `with_ledger_rows=False` leaves the entry with no live GL rows at all.
     """
     doc = journal_entry(transaction, number, ctx)
     if not linked:
@@ -79,7 +81,7 @@ def submit(
         if vendor is not None:
             line[FIELD] = vendor
     site.documents[(JOURNAL_ENTRY, name)] = {**doc, "docstatus": docstatus, "modified": f"{name}-modified"}
-    if docstatus != 1:
+    if docstatus != 1 or not with_ledger_rows:
         return
     for index, (line, vendor) in enumerate(zip(doc["accounts"], ledger_vendors or vendors, strict=True)):
         site.documents[(GL_ENTRY, f"GL-{name}-{index}")] = {
@@ -91,8 +93,12 @@ def submit(
         }
 
 
-def reconcile(site: _Site, name: str, transaction_id: str, entry: str) -> None:
-    """A Bank Transaction a person matched to `entry` in the Bank Reconciliation Tool."""
+def reconcile(site: _Site, name: str, transaction_id: str | None, entry: str) -> None:
+    """A Bank Transaction a person matched to `entry` in the Bank Reconciliation Tool.
+
+    With `transaction_id` None it is a bank line the sync never posted: a hand
+    import or a statement upload.
+    """
     site.documents[("Bank Transaction", name)] = {
         "docstatus": 1,
         "status": "Reconciled",
@@ -196,6 +202,63 @@ def test_a_card_refund_from_a_listed_vendor_is_a_vendor_to_set(posting_ctx, ledg
     assert (verdict.group, verdict.state, verdict.supplier) == (EntryGroup.VENDOR, EntryState.SET, "Microsoft")
 
 
+def reimbursement(amount_sign: int) -> Transaction:
+    """A reimbursement whose memo names JetBrains, a listed merchant, paid out or (sign +1) paid back."""
+    row = rows()["txn_card_ai"]
+    return dataclasses.replace(
+        row,
+        id="txn_reimbursement",
+        kind="expenseReimbursement",
+        amount=amount_sign * abs(row.amount),
+        external_memo="Reimbursement for expense at JetBrains s.r.o.",
+        counterparty_id="cp_member_1",
+        counterparty_name="Member One",
+    )
+
+
+def test_a_reimbursement_naming_a_listed_merchant_is_a_vendor_to_set(posting_ctx, ledger, site) -> None:
+    repaid = reimbursement(-1)
+    submit(site, "JE-1", repaid, "5204", posting_ctx)
+    both = vendor_site(suppliers={"Microsoft": "Microsoft", "JetBrains": "JetBrains Supplier"})
+    verdict = only(classify(ledger, both, transactions=[repaid]))
+    assert (verdict.group, verdict.state, verdict.supplier) == (
+        EntryGroup.VENDOR,
+        EntryState.SET,
+        "JetBrains Supplier",
+    )
+
+
+def test_money_coming_back_as_a_reimbursement_is_blank_on_purpose(posting_ctx, ledger, site) -> None:
+    returned = reimbursement(+1)
+    submit(site, "JE-1", returned, "5204", posting_ctx)
+    both = vendor_site(suppliers={"Microsoft": "Microsoft", "JetBrains": "JetBrains Supplier"})
+    verdict = only(classify(ledger, both, transactions=[returned]))
+    assert (verdict.group, verdict.state, verdict.supplier) == (EntryGroup.ON_PURPOSE, None, None)
+
+
+def test_tagged_lines_with_no_live_ledger_rows_is_half_done(posting_ctx, ledger, site) -> None:
+    # A submitted entry always has GL rows. Calling this SET would plan a
+    # write that changes nothing, run after run, and nobody would look.
+    submit(
+        site,
+        "JE-1",
+        rows()["txn_card_saas"],
+        "5204",
+        posting_ctx,
+        vendors=("Microsoft", "Microsoft"),
+        with_ledger_rows=False,
+    )
+    verdict = only(classify(ledger))
+    assert (verdict.group, verdict.state) == (EntryGroup.VENDOR, EntryState.HALF)
+    assert verdict.ledger_rows == ()
+
+
+def test_blank_lines_with_no_live_ledger_rows_is_still_to_set_or_closed(posting_ctx, ledger, site) -> None:
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx, with_ledger_rows=False)
+    assert only(classify(ledger)).state == EntryState.SET
+    assert only(classify(ledger, lock=CLOSED_AUGUST)).state == EntryState.CLOSED
+
+
 # --- closed periods -----------------------------------------------------------
 
 CLOSED_AUGUST = LockState(closed_through=dt.date(2026, 8, 31), bypass_role=None)
@@ -279,6 +342,25 @@ def test_an_entry_naming_a_transaction_not_read_needs_a_person(posting_ctx, ledg
     assert (verdict.group, verdict.supplier) == (EntryGroup.NEEDS_PERSON, None)
     assert verdict.reason == "Mercury transaction txn_card_saas was not read"
     assert verdict.transaction_ids == ("txn_card_saas",)
+
+
+def test_an_entry_paid_by_a_bank_line_the_sync_never_posted_needs_a_person(posting_ctx, ledger, site) -> None:
+    # The entry's own id names Microsoft, but a hand-imported bank line is
+    # matched to it too, and nothing says what that money was.
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
+    assert only(classify(ledger)).group == EntryGroup.VENDOR
+    reconcile(site, "BT-HAND", None, "JE-1")
+    verdict = only(classify(ledger))
+    assert (verdict.group, verdict.state, verdict.supplier) == (EntryGroup.NEEDS_PERSON, None, None)
+    assert verdict.reason == "bank line BT-HAND has no Mercury transaction"
+    assert verdict.transaction_ids == ("txn_card_saas",)
+
+
+def test_an_entry_reached_only_by_a_bank_line_the_sync_never_posted_needs_a_person(posting_ctx, ledger, site) -> None:
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx, linked=False)
+    reconcile(site, "BT-HAND", None, "JE-1")
+    verdict = only(classify(ledger))
+    assert (verdict.group, verdict.reason) == (EntryGroup.NEEDS_PERSON, "bank line BT-HAND has no Mercury transaction")
 
 
 # --- every entry, once --------------------------------------------------------
