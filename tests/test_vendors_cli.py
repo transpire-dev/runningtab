@@ -17,6 +17,8 @@ from runningtab import cli
 from runningtab.cli import app
 from runningtab.dimension import install_vendor_dimension
 from tests.conftest import EXAMPLE_BOOKS_DIR, VENDORS_TOML
+from tests.test_mercury_backfill import post_line
+from tests.test_mercury_ingest import _Bank, _mercury_for
 from tests.test_mercury_posting import _Site
 
 runner = CliRunner()
@@ -329,3 +331,177 @@ def test_a_doubled_supplier_is_refused_by_plan_and_apply_naming_both(
         assert "SUP-1" in result.output
         assert "SUP-2" in result.output
     assert _posts(site) == []
+
+
+# --- backfill-bank ----------------------------------------------------------
+
+
+def _backfill_world(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, site: _Site | None = None
+) -> tuple[_Site, list[bool]]:
+    """Books with the example vendors, both Suppliers on the site, and the Mercury fake behind the command."""
+    _books_with_vendors(tmp_path, monkeypatch)
+    site = site if site is not None else _Site()
+    for name in ("Microsoft", "JetBrains"):
+        site.documents[("Supplier", name)] = {"supplier_name": name, "disabled": 0}
+    asked = _use_site(site, monkeypatch)
+    monkeypatch.setattr(cli, "mercury_config", lambda books_site, env: None)
+    monkeypatch.setattr(cli, "MercuryClient", lambda cfg: _mercury_for(_Bank()))
+    return site, asked
+
+
+def _puts(site: _Site) -> list[httpx2.Request]:
+    return [r for r in site.requests if r.method == "PUT"]
+
+
+def _blank_line(site: _Site, transaction_id: str, **fields: object) -> str:
+    return post_line(site, transaction_id, party_type=None, party=None, **fields)
+
+
+def test_backfill_bank_plan_lists_each_blank_line_and_sends_no_write(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site, asked = _backfill_world(tmp_path, monkeypatch)
+    saas = _blank_line(site, "txn_card_saas")
+    ai = _blank_line(site, "txn_card_ai")
+    result = runner.invoke(app, ["vendors", "backfill-bank", "--target", "test"])
+    assert result.exit_code == 0, result.output
+    assert f"  set   {saas}  txn_card_saas  Supplier Microsoft" in result.output
+    assert f"  set   {ai}  txn_card_ai  Supplier JetBrains" in result.output
+    assert "   2  set" in result.output
+    assert asked == [True]
+    assert _puts(site) == []
+
+
+def test_backfill_bank_apply_writes_exactly_the_planned_lines(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site, asked = _backfill_world(tmp_path, monkeypatch)
+    saas = _blank_line(site, "txn_card_saas")
+    ai = post_line(site, "txn_card_ai", party_type="Customer", party="Acme")
+    result = runner.invoke(app, ["vendors", "backfill-bank", "--target", "test", "--apply", "--yes"])
+    assert result.exit_code == 0, result.output
+    assert [r.url.path.split("/")[-1] for r in _puts(site)] == [saas]
+    assert site.documents[("Bank Transaction", saas)]["party"] == "Microsoft"
+    assert site.documents[("Bank Transaction", ai)]["party"] == "Acme"
+    assert f"  left  {ai}  txn_card_ai  has Customer Acme, file says Supplier JetBrains" in result.output
+    assert f"  set   {saas}" in result.output
+    assert asked == [False]
+
+
+def test_backfill_bank_apply_asks_first_and_a_no_writes_nothing(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site, _ = _backfill_world(tmp_path, monkeypatch)
+    _blank_line(site, "txn_card_saas")
+    result = runner.invoke(app, ["vendors", "backfill-bank", "--target", "test", "--apply"], input="n\n")
+    assert result.exit_code == 1
+    assert "set the party on 1 Bank Transactions?" in result.output
+    assert "aborted" in result.output
+    assert _puts(site) == []
+
+
+def test_backfill_bank_a_refused_write_prints_the_message_and_exits_1(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site, _ = _backfill_world(tmp_path, monkeypatch)
+    saas = _blank_line(site, "txn_card_saas")
+    ai = _blank_line(site, "txn_card_ai")
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "PUT" and request.url.path.split("/")[-1] == saas:
+            site.requests.append(request)
+            message = "Not allowed to change <strong>party</strong>"
+            return httpx2.Response(417, json={"errors": [{"type": "ValidationError", "message": message}]})
+        return site.handler(request)
+
+    monkeypatch.setattr(cli, "Client", lambda cfg: Client(cfg, transport=httpx2.MockTransport(handler)))
+    result = runner.invoke(app, ["vendors", "backfill-bank", "--target", "test", "--apply", "--yes"])
+    assert result.exit_code == 1
+    assert f"  refused  {saas}  Not allowed to change party" in result.output
+    assert f"  set   {ai}" in result.output
+    assert site.documents[("Bank Transaction", ai)]["party"] == "JetBrains"
+    assert "Traceback" not in result.output
+
+
+def test_backfill_bank_a_revoked_credential_stops_the_run_in_a_sentence(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site, _ = _backfill_world(tmp_path, monkeypatch)
+    _blank_line(site, "txn_card_saas")
+    _blank_line(site, "txn_card_ai")
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "PUT":
+            site.requests.append(request)
+            message = "Not permitted to write <strong>Bank Transaction</strong>"
+            return httpx2.Response(403, json={"errors": [{"type": "PermissionError", "message": message}]})
+        return site.handler(request)
+
+    monkeypatch.setattr(cli, "Client", lambda cfg: Client(cfg, transport=httpx2.MockTransport(handler)))
+    result = runner.invoke(app, ["vendors", "backfill-bank", "--target", "test", "--apply", "--yes"])
+    assert result.exit_code == 1
+    assert "stopped: the site refused the credential: Not permitted to write Bank Transaction" in result.output
+    assert "set before it: none" in result.output
+    assert "Traceback" not in result.output
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+
+
+def test_backfill_bank_lists_a_duplicate_and_a_draft_and_never_writes_them(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site, _ = _backfill_world(tmp_path, monkeypatch)
+    first = _blank_line(site, "txn_card_saas")
+    site.documents[("Bank Transaction", "BT-AAA")] = {**site.documents[("Bank Transaction", first)], "docstatus": 2}
+    draft = _blank_line(site, "txn_card_ai", docstatus=0)
+    result = runner.invoke(app, ["vendors", "backfill-bank", "--target", "test", "--apply", "--yes"])
+    assert result.exit_code == 0, result.output
+    assert f"  left  BT-AAA, {first}  txn_card_saas  more than one bank line" in result.output
+    assert f"  left  {draft}  txn_card_ai  not submitted" in result.output
+    assert _puts(site) == []
+    assert "nothing to set" in result.output
+
+
+def test_backfill_bank_with_nothing_to_set_does_not_ask(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site, _ = _backfill_world(tmp_path, monkeypatch)
+    post_line(site, "txn_card_saas", party_type="Supplier", party="Microsoft")
+    result = runner.invoke(app, ["vendors", "backfill-bank", "--target", "test", "--apply"])
+    assert result.exit_code == 0, result.output
+    assert "nothing to set" in result.output
+    assert "?" not in result.output
+    assert "already set" in result.output
+    assert _puts(site) == []
+
+
+def test_backfill_bank_prints_a_cancelled_line_and_a_half_set_party_without_inventing_the_rest(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site, _ = _backfill_world(tmp_path, monkeypatch)
+    cancelled = post_line(site, "txn_card_saas", docstatus=2, party_type=None, party=None)
+    half = post_line(site, "txn_card_ai", party_type="Customer", party=None)
+    result = runner.invoke(app, ["vendors", "backfill-bank", "--target", "test"])
+    assert result.exit_code == 0, result.output
+    assert f"  left  {cancelled}  txn_card_saas  cancelled" in result.output
+    assert f"  left  {half}  txn_card_ai  has Customer, file says Supplier JetBrains" in result.output
+
+
+def test_backfill_bank_prints_the_site_problems_above_the_plan(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site, _ = _backfill_world(tmp_path, monkeypatch)
+    del site.documents[("Supplier", "JetBrains")]
+    _blank_line(site, "txn_card_saas")
+    result = runner.invoke(app, ["vendors", "backfill-bank", "--target", "test"])
+    assert result.exit_code == 0, result.output
+    assert result.output.index("JetBrains has no Supplier on the site") < result.output.index("  set   ")
+
+
+def test_backfill_bank_without_vendors_toml_says_so(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    site = _Site()
+    _use_site(site, monkeypatch)
+    result = runner.invoke(app, ["vendors", "backfill-bank", "--target", "test", "--apply", "--yes"])
+    assert result.exit_code == 1
+    assert "no vendors.toml in" in result.output
+    assert site.requests == []

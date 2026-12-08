@@ -72,7 +72,7 @@ After editing the file, create the new Suppliers:
 runningtab vendors apply --target books
 ```
 
-Then run both backfills that `runningtab vendors --help` lists: one fills the party on existing Bank Transactions, the other the vendor on entries already drafted or submitted. Sync carries the vendor on new rows.
+Then run both backfills: `runningtab vendors backfill-bank` fills the party on existing Bank Transactions, and a second fills the vendor on entries already drafted or submitted. Sync carries the vendor on new rows.
 
 ## Check health
 
