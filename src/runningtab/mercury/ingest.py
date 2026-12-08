@@ -39,6 +39,7 @@ from decimal import Decimal
 
 from icedcoffee_sync.frappe.errors import FrappeError, PermissionError_, RateLimitError, TimestampMismatchError
 
+from runningtab.mercury.backfill import PartyAction, plan_bank_parties
 from runningtab.mercury.classify import Decision, Route, classify, is_internal_transfer
 from runningtab.mercury.client import MercuryClient
 from runningtab.mercury.models import Event, Operation, Status, Transaction
@@ -60,6 +61,7 @@ from runningtab.mercury.posting import (
 from runningtab.mercury.receipts import ReceiptFetcher, ReceiptReport, attach_receipts
 from runningtab.mercury.state import DryRunState, IngestState, State
 from runningtab.mercury.vouchers import Unneeded, VoucherReport, draft_vouchers
+from runningtab.vendors import Unlisted, unlisted
 
 
 @dataclasses.dataclass(frozen=True)
@@ -120,6 +122,12 @@ class IngestReport:
     # retirement is never silent. Not a reason for the exit code.
     failed: list[tuple[str, str]] = dataclasses.field(default_factory=list)
     attention: list[tuple[str, str]] = dataclasses.field(default_factory=list)
+    # Spend `vendors.toml` does not name, so its vendor is left blank. Empty
+    # when the books have no `vendors.toml`. See `runningtab.vendors.unlisted`.
+    unlisted: list[Unlisted] = dataclasses.field(default_factory=list)
+    # Bank Transactions whose party `vendors.toml` gives them and that have
+    # none yet: a follow-up a person runs, so it does not set the exit code.
+    awaiting_party: list[str] = dataclasses.field(default_factory=list)
     # A coded row dated on or before Books Closed Through: its Bank
     # Transaction is posted above like any other, but no voucher is drafted.
     # See `runningtab.mercury.vouchers.VoucherReport.closed`.
@@ -164,7 +172,13 @@ class IngestReport:
         individual step looks like it worked.
         """
         return bool(
-            self.attention or self.uncoded or self.orphans or self.closed or self.unneeded or not self.balances_ok
+            self.attention
+            or self.uncoded
+            or self.unlisted
+            or self.orphans
+            or self.closed
+            or self.unneeded
+            or not self.balances_ok
         )
 
 
@@ -583,6 +597,42 @@ def propose_vouchers(
     report.uncoded = [row for row in report.uncoded if row[0] not in result.handled_in_ledger]
 
 
+def report_vendors(
+    transactions: Iterable[Transaction],
+    ctx: PostingContext,
+    ledger: Ledger,
+    report: IngestReport,
+    *,
+    own_account_ids: Iterable[str],
+    now: dt.datetime,
+) -> None:
+    """Say what the vendor vocabulary could not do this run, so a blank vendor never goes unexplained.
+
+    Three things, each a person's to act on: the setup the site lacks (one
+    `vendors` attention line each, from `VendorSite.problems`), the spend the
+    file does not name, and the existing Bank Transactions still waiting for
+    their party. Reads and writes nothing about the vocabulary beyond one paged
+    read of the Bank Transactions; a books directory with no `vendors.toml`
+    has no vendor site and makes no request here.
+
+    A transaction with two Bank Transactions cannot be counted, and the sweep
+    has already said so for the posting; here it only means the count is
+    unknown, which is reported rather than failing the run.
+    """
+    site = ctx.vendor_site
+    if site is None:
+        return
+    own = list(own_account_ids)
+    report.attention.extend(("vendors", problem) for problem in site.problems)
+    report.unlisted = unlisted(transactions, site.vendors, now, own_account_ids=own)
+    try:
+        changes = plan_bank_parties(transactions, bank_transaction_rows(ledger), site, own_account_ids=own)
+    except PostingError as exc:
+        report.attention.append(("vendors", f"bank lines awaiting a party could not be counted: {exc}"))
+        return
+    report.awaiting_party = [change.bank_transaction for change in changes if change.action is PartyAction.SET]
+
+
 def fetch_receipts(
     transactions: Iterable[Transaction],
     ledger: Ledger,
@@ -675,6 +725,7 @@ def run_snapshot(
         posted &= apply_transaction(transaction, ctx, ledger, report, dry_run=dry_run)
     propose_vouchers(transactions, ctx, ledger, report, own_account_ids=account_ids, dry_run=dry_run)
     fetch_receipts(transactions, ledger, report, receipts=receipts, dry_run=dry_run)
+    report_vendors(transactions, ctx, ledger, report, own_account_ids=account_ids, now=now)
     # Bank Transactions whose Mercury transaction is no longer returned. The
     # loop above only ever walks FORWARD, from Mercury into the ledger, so a
     # transaction that disappeared -- a pending charge cancelled while the log
@@ -790,6 +841,7 @@ def run_sync(
     sweep_hints(transactions, ctx, ledger, report, dry_run=dry_run)
     propose_vouchers(transactions, ctx, ledger, report, own_account_ids=account_ids, dry_run=dry_run)
     fetch_receipts(transactions, ledger, report, receipts=receipts, dry_run=dry_run)
+    report_vendors(transactions, ctx, ledger, report, own_account_ids=account_ids, now=now)
     if not report.balances:
         # `balances_ok` is vacuously true over no accounts, so losing account
         # visibility during a quiet spell produced a clean report and a

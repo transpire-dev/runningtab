@@ -148,7 +148,7 @@ from runningtab.site import (
     store_books_credential,
 )
 from runningtab.suppliers import SupplierPlan, apply_suppliers, plan_suppliers, read_suppliers
-from runningtab.vendors import Vendors, VendorsError, load_vendors
+from runningtab.vendors import Unlisted, Vendors, VendorsError, load_vendors, unlisted
 
 app = typer.Typer(help="Keep a company's books in ERPNext.", no_args_is_help=True)
 coa_app = typer.Typer(help="Chart of accounts.", no_args_is_help=True)
@@ -1795,6 +1795,20 @@ def _print_ledger_outcome(report: IngestReport) -> None:
             typer.echo(f"  . {transaction_id} {reason}")
 
 
+def _print_unlisted(unlisted: list[Unlisted]) -> None:
+    """Spend `vendors.toml` does not name: what to add to the file, with the id to paste where there is one."""
+    if not unlisted:
+        return
+    typer.echo(
+        f"unlisted  {len(unlisted):4}  (spend vendors.toml does not name; no vendor is guessed -- add it to the file)"
+    )
+    for item in unlisted:
+        named = f"  id {item.counterparty_id}" if item.counterparty_id is not None else ""
+        typer.echo(
+            f"  ! {item.gap}: {item.name}{named}  ({len(item.transaction_ids)} rows, oldest {item.oldest_days}d)"
+        )
+
+
 def _print_coverage(report: IngestReport) -> None:
     """The two ways the ledger can look fine while being incomplete."""
     if report.uncoded:
@@ -1803,6 +1817,12 @@ def _print_coverage(report: IngestReport) -> None:
         typer.echo(f"uncoded   {len(report.uncoded):4}  (settled, non-transfer, no GL code)")
         for transaction_id, age in report.uncoded[:10]:
             typer.echo(f"  ! {transaction_id} {age}d")
+    _print_unlisted(report.unlisted)
+    if report.awaiting_party:
+        typer.echo(
+            f"party     {len(report.awaiting_party):4}  (Bank Transactions without the party vendors.toml gives "
+            "them; run `runningtab vendors backfill-bank --target <target>`)"
+        )
     for check in report.balances:
         verdict = "ok" if check.ok else f"OFF BY {check.difference}"
         typer.echo(f"balance   {check.label}: reported {check.reported} computed {check.computed} {verdict}")
@@ -1861,6 +1881,13 @@ def _run_ingest(
     snapshot: bool,
 ) -> None:
     _refuse_sandbox_into_the_ledger(env, target)
+    # Read before any client opens, so a vocabulary that cannot be read refuses
+    # before a request is made. None when the books have no `vendors.toml`, and
+    # then the run reads and says nothing about vendors.
+    try:
+        vendors = load_vendors(books.vendors_path)
+    except VendorsError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--books") from exc
     # The one client in this CLI built with submit capability; see ingest_config.
     config = ingest_config(books.site, target)
     typer.echo(f"site: {config.url}")
@@ -1881,6 +1908,7 @@ def _run_ingest(
                 bot_user=books.bot.user,
                 mercury=mercury,
                 company=company,
+                vendors=vendors,
             )
         except PeriodError as exc:
             # A bot that cannot see Books Closed Through: refused before
@@ -2362,6 +2390,26 @@ def vendors_install_dimension(ctx: typer.Context, target: TargetOption, yes: Yes
             "warning: the field cannot change on a submitted Journal Entry, "
             "so submitted entries cannot be backfilled by repost"
         )
+
+
+@vendors_app.command("unlisted")
+def vendors_unlisted(ctx: typer.Context, target: TargetOption) -> None:
+    """List the spend vendors.toml does not name, with the ids to paste into it. Reads Mercury only.
+
+    Needs no ledger setup: it compares every Mercury transaction with the
+    file, so it can be run before the Suppliers or the dimension exist. Exits 1
+    when anything is unlisted.
+    """
+    books = _books(ctx)
+    vendors = _books_vendors(books)
+    with MercuryClient(mercury_config(books.site, MERCURY_FOR_TARGET[target])) as mercury:
+        transactions, _, account_ids = read_everything(mercury)
+    found = unlisted(transactions, vendors, dt.datetime.now(dt.UTC), own_account_ids=account_ids)
+    if not found:
+        typer.echo("every spend name is in vendors.toml")
+        return
+    _print_unlisted(found)
+    raise typer.Exit(code=1)
 
 
 def _books_vendors(books: Books) -> Vendors:
