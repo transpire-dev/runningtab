@@ -10,6 +10,7 @@ import pytest
 from runningtab.dimension import (
     DIMENSION_DOCTYPES,
     DimensionError,
+    DimensionIncompleteError,
     DimensionReport,
     install_vendor_dimension,
     vendor_dimension_field,
@@ -103,3 +104,27 @@ def test_vendor_dimension_field_reads_the_sites_fieldname(site: _Site, ledger) -
     assert vendor_dimension_field(ledger) == "vendor_x"
     site.documents[("Accounting Dimension", "Supplier")]["disabled"] = 1
     assert vendor_dimension_field(ledger) is None
+
+
+def test_two_enabled_supplier_dimensions_are_refused_by_both_entry_points(site: _Site, ledger) -> None:  # noqa: F811
+    _allow_repost(site)
+    site.documents[("Accounting Dimension", "Supplier")] = dict(EXISTING_DIMENSION)
+    site.documents[("Accounting Dimension", "Supplier 2")] = {**EXISTING_DIMENSION, "fieldname": "payee"}
+    with pytest.raises(DimensionError, match="'vendor' and 'payee'"):
+        vendor_dimension_field(ledger)
+    with pytest.raises(DimensionError, match="'vendor' and 'payee'"):
+        install_vendor_dimension(ledger)
+    assert _dimension_inserts(site) == []
+
+
+def test_a_timeout_after_creating_says_the_dimension_exists(site: _Site, ledger) -> None:  # noqa: F811
+    _allow_repost(site)
+    now = [0.0]
+
+    def clock() -> float:
+        now[0] += 100.0
+        return now[0]
+
+    with pytest.raises(DimensionIncompleteError, match="was created"):
+        install_vendor_dimension(ledger, sleep=lambda _s: None, clock=clock)
+    assert len(_dimension_inserts(site)) == 1
