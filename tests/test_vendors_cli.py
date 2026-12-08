@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 import pathlib
 import shutil
 
@@ -259,7 +260,7 @@ def test_a_site_refusing_the_supplier_insert_is_one_sentence_not_a_traceback(
     monkeypatch.setattr(cli, "Client", lambda cfg: Client(cfg, transport=httpx2.MockTransport(handler)))
     result = runner.invoke(app, ["vendors", "apply", "--target", "test", "--yes"])
     assert result.exit_code == 1
-    assert "refused: the site said no: No permission for Supplier" in result.output
+    assert "refused: the site said no to Supplier JetBrains: No permission for Supplier" in result.output
     assert "Traceback" not in result.output
     assert result.exception is None or isinstance(result.exception, SystemExit)
 
@@ -272,3 +273,59 @@ def test_a_books_directory_without_vendors_toml_says_so(command: list[str], monk
     assert result.exit_code == 1
     assert "no vendors.toml in" in result.output
     assert site.requests == []
+
+
+def _three_vendors(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _books_with_vendors(tmp_path, monkeypatch)
+    books = pathlib.Path(os.environ["RUNNINGTAB_BOOKS"])
+    (books / "vendors.toml").write_text(
+        VENDORS_TOML + '\n[vendors.Gadgetry]\ncard = ["cp_gadgetry"]\n', encoding="utf-8"
+    )
+
+
+def test_a_refusal_part_way_names_what_was_made_what_was_refused_and_what_was_not_tried(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _three_vendors(tmp_path, monkeypatch)
+    site = _Site()
+    _use_site(site, monkeypatch)
+    posts = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal posts
+        if request.method == "POST":
+            posts += 1
+            if posts == 2:
+                error = {"type": "DuplicateEntryError", "message": "Supplier JetBrains already exists"}
+                return httpx2.Response(409, json={"errors": [error]})
+        return site.handler(request)
+
+    monkeypatch.setattr(cli, "Client", lambda cfg: Client(cfg, transport=httpx2.MockTransport(handler)))
+    result = runner.invoke(app, ["vendors", "apply", "--target", "test", "--yes"])
+    assert result.exit_code == 1
+    assert "created Microsoft" in result.output
+    assert "refused: the site said no to Supplier JetBrains: Supplier JetBrains already exists" in result.output
+    assert "not attempted: Gadgetry" in result.output
+    assert "created before the refusal: Microsoft" in result.output
+    assert "Traceback" not in result.output
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+
+
+def _two_suppliers_named(site: _Site) -> None:
+    site.documents[("Supplier", "SUP-1")] = {"supplier_name": "JetBrains", "disabled": 0}
+    site.documents[("Supplier", "SUP-2")] = {"supplier_name": " jetbrains", "disabled": 0}
+
+
+def test_a_doubled_supplier_is_refused_by_plan_and_apply_naming_both(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _books_with_vendors(tmp_path, monkeypatch)
+    site = _supplier_site()
+    _two_suppliers_named(site)
+    _use_site(site, monkeypatch)
+    for command in (["plan"], ["apply", "--yes"]):
+        result = runner.invoke(app, ["vendors", *command, "--target", "test"])
+        assert result.exit_code == 1
+        assert "SUP-1" in result.output
+        assert "SUP-2" in result.output
+    assert _posts(site) == []
