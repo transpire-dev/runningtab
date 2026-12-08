@@ -415,6 +415,100 @@ def test_a_site_without_the_dimension_classifies_without_reading_the_ledger(post
     assert requests_for(site, GL_ENTRY) == []
 
 
+# --- reading in bulk ------------------------------------------------------------
+
+
+def single_document_reads(site: _Site) -> list[httpx2.Request]:
+    """The GETs of one document by name, `/document/<Doctype>/<name>`."""
+    return [
+        r for r in site.requests if r.method == "GET" and r.url.path.replace("%20", " ").split("/")[-2] != "document"
+    ]
+
+
+def list_reads(site: _Site) -> list[tuple[str, tuple[str, ...]]]:
+    """Each paged list read as (doctype, fields), so two runs can be compared."""
+    return [
+        (r.url.path.replace("%20", " ").split("/")[-1], tuple(json.loads(r.url.params["fields"])))
+        for r in site.requests
+        if r.method == "GET" and r.url.path.replace("%20", " ").split("/")[-2] == "document"
+    ]
+
+
+def ledger_of(site: _Site, entries: int, posting_ctx) -> None:
+    """`entries` submitted entries, each with a reconciled bank line."""
+    for index in range(entries):
+        submit(site, f"JE-{index}", rows()["txn_card_saas"], "5204", posting_ctx)
+        reconcile(site, f"BT-{index}", f"bank-{index}", f"JE-{index}")
+
+
+def test_classifying_reads_no_document_by_name_and_the_same_lists_however_many_entries(posting_ctx) -> None:
+    reads = {}
+    for count in (1, 5):
+        fresh = _Site()
+        ledger_of(fresh, count, posting_ctx)
+        with Client(SITE, transport=httpx2.MockTransport(fresh.handler)) as client:
+            verdicts = classify(client)
+        assert len(verdicts) == count
+        assert single_document_reads(fresh) == []
+        reads[count] = list_reads(fresh)
+    assert reads[1] == reads[5]
+    assert [doctype for doctype, _ in reads[5]] == [
+        "Journal Entry",
+        "Journal Entry",
+        "Bank Transaction",
+        "Bank Transaction",
+        "GL Entry",
+    ]
+
+
+def test_an_entry_keeps_its_own_modified_and_its_lines_keep_their_names(posting_ctx, ledger, site) -> None:
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx, vendors=("Microsoft", None))
+    verdict = only(classify(ledger))
+    assert verdict.journal_entry == "JE-1"
+    assert verdict.modified == "JE-1-modified"
+    assert [(name, vendor) for name, _, vendor in verdict.lines] == [("JE-1-line-0", "Microsoft"), ("JE-1-line-1", "")]
+
+
+def test_lines_come_back_in_the_entrys_own_order_whatever_order_the_site_sends_them(posting_ctx, ledger, site) -> None:
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
+    first, second = site.documents[(JOURNAL_ENTRY, "JE-1")]["accounts"]
+    first["idx"], second["idx"] = 1, 2
+    site.documents[(JOURNAL_ENTRY, "JE-1")]["accounts"] = [second, first]
+    verdict = only(classify(ledger))
+    assert [name for name, _, _ in verdict.lines] == ["JE-1-line-0", "JE-1-line-1"]
+
+
+@pytest.mark.parametrize("drop", [False, True], ids=["left join keeps a parent with no children", "join drops it"])
+def test_an_entry_with_no_lines_and_a_bank_line_with_no_payment_rows_still_classify(
+    posting_ctx, ledger, site, drop: bool
+) -> None:
+    site.drop_childless_parents = drop
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
+    submit(site, "JE-2", rows()["txn_card_ai"], "5204", posting_ctx)
+    site.documents[(JOURNAL_ENTRY, "JE-2")]["accounts"] = []
+    reconcile(site, "BT-1", "bank-1", "JE-1")
+    site.documents[("Bank Transaction", "BT-2")] = {
+        "docstatus": 1,
+        "status": "Reconciled",
+        TRANSACTION_ID_FIELD: "bank-2",
+        "payment_entries": [],
+    }
+    verdicts = {v.journal_entry: v for v in classify(ledger)}
+    assert set(verdicts) == {"JE-1", "JE-2"}
+    assert len(verdicts["JE-1"].lines) == 2
+    assert "bank-1" in verdicts["JE-1"].transaction_ids
+    assert verdicts["JE-2"].lines == ()
+    assert verdicts["JE-2"].modified == "JE-2-modified"
+
+
+def test_a_child_field_named_name_overwrites_the_parents_unless_aliased(posting_ctx, ledger, site) -> None:
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
+    unaliased = list(ledger.iter_all(JOURNAL_ENTRY, fields=["name", "accounts.name"]))
+    assert [row["name"] for row in unaliased] == ["JE-1-line-0", "JE-1-line-1"]
+    aliased = list(ledger.iter_all(JOURNAL_ENTRY, fields=["name as entry", "accounts.name as line"]))
+    assert [(row["entry"], row["line"]) for row in aliased] == [("JE-1", "JE-1-line-0"), ("JE-1", "JE-1-line-1")]
+
+
 # --- whether the site can repost ------------------------------------------------
 
 
