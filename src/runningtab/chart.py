@@ -7,10 +7,14 @@ empty group cannot be expressed. Every check here fails at load time so
 that nothing fails halfway through an apply.
 
 A tag block holds at most one `root:` tag, at most one ERPNext account type,
-and the reserved word `no-bank-line`, which says the account only ever
-receives a period-end or adjustment journal. The chart is the one place that
-fact is written down; `runningtab.mercury.categories` reads it rather than keeping
-a list of numbers beside the chart, because such a list goes stale invisibly.
+and two reserved words. `no-bank-line` says the account only ever receives a
+period-end or adjustment journal. `pending-resolution` marks the one account
+that holds charges the company is contesting; at most one account carries it,
+it must be postable, and it cannot also be `no-bank-line`, because a disputed
+charge is exactly what gets coded against a bank line. The chart is the one
+place those facts are written down; `runningtab.mercury.categories` reads
+them rather than keeping a list of numbers beside the chart, because such a
+list goes stale invisibly.
 """
 
 from __future__ import annotations
@@ -56,6 +60,11 @@ _ROOT_TAG_PREFIX = "root:"
 # a disposal gain -- and so can never be what somebody picks against a bank
 # line. `runningtab.mercury.categories` reads it and offers no category for those.
 NO_BANK_LINE_TAG = "no-bank-line"
+# A second reserved word, recognised the same way. It marks the one account
+# that holds charges the company is contesting -- fraud, a duplicate, a service
+# billed after cancellation -- so the rest of the tool finds that account by
+# this tag and never by its number.
+PENDING_RESOLUTION_TAG = "pending-resolution"
 
 
 class ChartError(ValueError):
@@ -72,6 +81,9 @@ class ChartEntry:
     # `DesiredAccount` because it says nothing to ERPNext: the account is
     # ordinary there, and only the bank-facing pickers care.
     no_bank_line: bool = False
+    # Whether the line carried `pending-resolution`. Here for the same reason
+    # as `no_bank_line`: ERPNext sees an ordinary account.
+    pending_resolution: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -102,11 +114,12 @@ def _split_name_and_tags(rest: str, lineno: int) -> tuple[str, list[str]]:
     return name, tags
 
 
-def _parse_tags(tags: list[str], lineno: int) -> tuple[str | None, str | None, bool]:
-    """Split tags into (root type or None, account type or None, no-bank-line)."""
+def _parse_tags(tags: list[str], lineno: int) -> tuple[str | None, str | None, bool, bool]:
+    """Split tags into (root type or None, account type or None, no-bank-line, pending-resolution)."""
     root_declared: str | None = None
     account_type: str | None = None
     no_bank_line = False
+    pending_resolution = False
     for tag in tags:
         if tag.startswith(_ROOT_TAG_PREFIX):
             if root_declared is not None:
@@ -119,11 +132,17 @@ def _parse_tags(tags: list[str], lineno: int) -> tuple[str | None, str | None, b
             if no_bank_line:
                 raise ChartError(f"line {lineno}: more than one {NO_BANK_LINE_TAG!r} tag")
             no_bank_line = True
+        elif tag == PENDING_RESOLUTION_TAG:
+            # Matched before the account-type slot, for the same reason as
+            # `no-bank-line`.
+            if pending_resolution:
+                raise ChartError(f"line {lineno}: more than one {PENDING_RESOLUTION_TAG!r} tag")
+            pending_resolution = True
         else:
             if account_type is not None:
                 raise ChartError(f"line {lineno}: more than one account-type tag ({account_type!r}, {tag!r})")
             account_type = tag
-    return root_declared, account_type, no_bank_line
+    return root_declared, account_type, no_bank_line, pending_resolution
 
 
 @dataclasses.dataclass
@@ -207,7 +226,7 @@ def _parse_account_line(raw: str, lineno: int, state: _ParseState) -> None:
     del state.ancestors[level:]
     parent_number = state.ancestors[-1] if state.ancestors else None
 
-    root_declared, account_type, no_bank_line = _parse_tags(tags, lineno)
+    root_declared, account_type, no_bank_line, pending_resolution = _parse_tags(tags, lineno)
     root_type = _account_root_type(level, parent_number, root_declared, number, lineno, state)
 
     try:
@@ -229,6 +248,7 @@ def _parse_account_line(raw: str, lineno: int, state: _ParseState) -> None:
             ),
             note="",
             no_bank_line=no_bank_line,
+            pending_resolution=pending_resolution,
         )
     )
     state.last_entry_index = len(state.entries) - 1
@@ -287,6 +307,7 @@ def parse_chart_entries(text: str) -> list[ChartEntry]:
     _check_roots(accounts)
     _check_defaults(accounts, document.defaults)
     _check_suspense(accounts)
+    _check_pending_resolution(document.entries)
     return document.entries
 
 
@@ -332,6 +353,33 @@ def _check_suspense(accounts: list[DesiredAccount]) -> None:
         raise ChartError(
             f"suspense account {SUSPENSE_ACCOUNT_NUMBER} has root_type {account.root_type!r}; expected 'Expense'"
         )
+
+
+def pending_resolution_account(entries: list[ChartEntry]) -> DesiredAccount | None:
+    """The account tagged `pending-resolution`, or None when the chart has none.
+
+    The chart checks guarantee at most one, so a caller never has to choose.
+    """
+    return next((entry.account for entry in entries if entry.pending_resolution), None)
+
+
+def _check_pending_resolution(entries: list[ChartEntry]) -> None:
+    """At most one account is tagged `pending-resolution`; it is postable and offered against bank lines."""
+    tagged = [entry for entry in entries if entry.pending_resolution]
+    if len(tagged) > 1:
+        numbers = ", ".join(entry.account.number for entry in tagged)
+        raise ChartError(f"more than one account tagged {PENDING_RESOLUTION_TAG!r}: {numbers}")
+    for entry in tagged:
+        number = entry.account.number
+        if entry.account.is_group:
+            raise ChartError(
+                f"account {number} is tagged {PENDING_RESOLUTION_TAG!r} but is a group and cannot be posted to"
+            )
+        if entry.no_bank_line:
+            raise ChartError(
+                f"account {number} carries both {PENDING_RESOLUTION_TAG!r} and {NO_BANK_LINE_TAG!r}; "
+                f"a disputed charge is coded against a bank line, so it cannot be an account no bank line reaches"
+            )
 
 
 def _check_roots(accounts: list[DesiredAccount]) -> None:

@@ -24,6 +24,13 @@
       1143 Employee Advances
            > Money advanced to a person against expenses they have not yet
            > submitted. Cleared when the expense claim arrives.
+      1144 Disputed Charges (pending resolution)              [pending-resolution]
+           > A card or bank charge being contested: fraud, a duplicate, a
+           > service billed after cancellation. Money owed back to us, not an
+           > expense. The refund is coded here too and returns the balance to
+           > zero; if the dispute is lost, journal it out to the expense it
+           > belongs to. Anything sitting here is unfinished, and the health
+           > report ages it.
   1200 Fixed Assets
     1210 Computers & Equipment                                [Fixed Asset]
          > Laptops, test devices and lab equipment above the capitalisation
