@@ -20,10 +20,10 @@ from icedcoffee_sync.frappe.errors import FrappeError, PermissionError_, RateLim
 
 from runningtab.mercury.classify import classify, is_internal_transfer
 from runningtab.mercury.models import Transaction
-from runningtab.mercury.posting import BANK_TRANSACTION, Ledger, LedgerRows, as_read, existing_in, plain_message
+from runningtab.mercury.posting import BANK_TRANSACTION, Ledger, LedgerRows, as_read, plain_message
 from runningtab.vendors import Party, VendorSite
 
-_CANCELLED = 2
+_DRAFT, _CANCELLED = 0, 2
 
 
 class PartyAction(enum.StrEnum):
@@ -33,6 +33,8 @@ class PartyAction(enum.StrEnum):
     SAME = "already set"
     OTHER = "left: it already names another party"
     CANCELLED = "left: cancelled"
+    DRAFT = "left: not submitted"
+    DUPLICATE = "left: more than one bank line"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -59,8 +61,12 @@ def _current_party(row: dict) -> Party | None:
 
 
 def _action(row: dict, current: Party | None, wanted: Party) -> PartyAction:
-    if row.get("docstatus") == _CANCELLED:
+    docstatus = int(row.get("docstatus") or 0)
+    if docstatus == _CANCELLED:
         return PartyAction.CANCELLED
+    # A draft is a row a person imported by hand; the sync's own lines are submitted.
+    if docstatus == _DRAFT:
+        return PartyAction.DRAFT
     if current is None:
         return PartyAction.SET
     return PartyAction.SAME if current == wanted else PartyAction.OTHER
@@ -75,7 +81,7 @@ def plan_bank_parties(
 ) -> list[PartyChange]:
     """Each posted bank line that has a party to get, in the order of `transactions`.
 
-    A transaction with no Bank Transaction, one that is not posted as a bank
+    A transaction with two Bank Transactions is listed once as a duplicate. A transaction with no Bank Transaction, one that is not posted as a bank
     line, an internal transfer, or one whose party the site cannot name is not
     listed: there is nothing to say about it.
     """
@@ -84,10 +90,25 @@ def plan_bank_parties(
     for transaction in transactions:
         if not classify(transaction).posts or is_internal_transfer(transaction, own):
             continue
-        row = existing_in(posted, transaction.id)
+        rows = posted.of(transaction.id)
         wanted = site.party_for(transaction)
-        if row is None or wanted is None:
+        if not rows or wanted is None:
             continue
+        if len(rows) > 1:
+            # Posting counts a cancelled row too (the id is unique on Bank
+            # Transaction), so any second row is a duplicate a person resolves.
+            changes.append(
+                PartyChange(
+                    transaction_id=transaction.id,
+                    bank_transaction=", ".join(sorted(str(r["name"]) for r in rows)),
+                    wanted=wanted,
+                    current=None,
+                    action=PartyAction.DUPLICATE,
+                    modified=None,
+                )
+            )
+            continue
+        (row,) = rows
         current = _current_party(row)
         changes.append(
             PartyChange(

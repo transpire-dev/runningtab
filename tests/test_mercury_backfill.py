@@ -9,6 +9,7 @@ from typing import Any
 import httpx2
 import pytest
 from icedcoffee_sync.frappe.client import Client, SiteConfig
+from icedcoffee_sync.frappe.errors import PermissionError_
 
 from runningtab.mercury.backfill import PartyAction, PartyChange, apply_bank_parties, plan_bank_parties
 from runningtab.mercury.posting import TRANSACTION_ID_FIELD, bank_transaction_rows
@@ -179,3 +180,64 @@ def test_a_refusal_is_that_rows_result_and_the_rest_go_on(own_account_ids) -> No
     ]
     assert site.documents[("Bank Transaction", other)]["party"] == "JetBrains"
     assert site.documents[("Bank Transaction", refused)]["party"] is None
+
+
+def test_a_draft_row_is_listed_and_never_written(ledger, site, own_account_ids) -> None:
+    post_line(site, CARD_CHARGE, docstatus=0, party_type=None, party=None)
+    (change,) = plan_for(ledger, all_transactions(), own_account_ids)
+    assert change.action is PartyAction.DRAFT
+    assert [result for _, result in apply_bank_parties(ledger, [change])] == ["left: not submitted"]
+    assert puts(site) == []
+
+
+@pytest.mark.parametrize("half", [{"party_type": "Customer", "party": None}, {"party_type": None, "party": "Acme"}])
+def test_a_half_set_party_is_left_as_another_party(ledger, site, own_account_ids, half) -> None:
+    post_line(site, CARD_CHARGE, **half)
+    (change,) = plan_for(ledger, all_transactions(), own_account_ids)
+    assert change.action is PartyAction.OTHER
+    apply_bank_parties(ledger, [change])
+    assert puts(site) == []
+
+
+def test_a_duplicated_transaction_is_one_listed_change_and_the_rest_are_planned(ledger, site, own_account_ids) -> None:
+    post_line(site, CARD_CHARGE, party_type=None, party=None)
+    site.documents[("Bank Transaction", "BT-AAA")] = {
+        **site.documents[("Bank Transaction", f"BT-{CARD_CHARGE}")],
+        "docstatus": 2,
+    }
+    other = post_line(site, "txn_card_ai", party_type=None, party=None)
+    transactions = [by_id(all_transactions())[CARD_CHARGE], by_id(all_transactions())["txn_card_ai"]]
+    duplicate, planned = plan_for(ledger, transactions, own_account_ids)
+    assert duplicate == PartyChange(
+        transaction_id=CARD_CHARGE,
+        bank_transaction=f"BT-AAA, BT-{CARD_CHARGE}",
+        wanted=MICROSOFT,
+        current=None,
+        action=PartyAction.DUPLICATE,
+        modified=None,
+    )
+    assert (planned.bank_transaction, planned.action) == (other, PartyAction.SET)
+    results = apply_bank_parties(ledger, [duplicate, planned])
+    assert [result for _, result in results] == ["left: more than one bank line", "set"]
+    assert [r.url.path.split("/")[-1] for r in site.requests if r.method == "PUT"] == [other]
+
+
+class _SiteRefusingTheCredential(_Site):
+    def handler(self, request: httpx2.Request) -> httpx2.Response:
+        if request.method == "PUT":
+            self.requests.append(request)
+            message = "Not permitted to write <strong>Bank Transaction</strong>"
+            return httpx2.Response(403, json={"errors": [{"type": "PermissionError", "message": message}]})
+        return super().handler(request)
+
+
+def test_a_refused_credential_stops_the_loop_and_propagates(own_account_ids) -> None:
+    site = _SiteRefusingTheCredential()
+    post_line(site, CARD_CHARGE, party_type=None, party=None)
+    post_line(site, "txn_card_ai", party_type=None, party=None)
+    with Client(SITE, transport=httpx2.MockTransport(site.handler)) as ledger:
+        transactions = [by_id(all_transactions())[CARD_CHARGE], by_id(all_transactions())["txn_card_ai"]]
+        changes = plan_for(ledger, transactions, own_account_ids)
+        with pytest.raises(PermissionError_):
+            apply_bank_parties(ledger, changes)
+    assert len([r for r in site.requests if r.method == "PUT"]) == 1
