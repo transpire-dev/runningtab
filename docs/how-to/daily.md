@@ -53,11 +53,12 @@ You can also code during reconciliation. A reconciled Bank Transaction, or one w
 runningtab health --target books
 ```
 
-Health reads only and prints six sections:
+Health reads only and prints seven sections:
 
 - `balance invariant`: Checks account transaction totals against Mercury balances.
 - `uncoded spend, aged`: Fails when uncoded, settled, non-transfer rows exceed 14 days.
 - `suspense contents`: Reports the contents and age of suspense account `5299`.
+- `pending resolution, aged`: Reports the contents and age of the account the chart tags `pending-resolution`. Fails when the account has held a balance for over 90 days.
 - `webhook subscription health`: Currently unavailable because the check is not built.
 - `event cursor age`: Fails when the last full sync exceeds seven days or state contains no cursor.
 - `closed periods`: Checks close status and compares rebuilt quarter files with stored packages.
@@ -65,6 +66,17 @@ Health reads only and prints six sections:
 Because webhook health is unavailable, `--strict` always exits `1`.
 
 The cursor check needs sync’s default state path: run health on the same machine, as the same user, with the same `XDG_STATE_HOME`, and run sync without `--state`. Before relying on scheduled health alerts, verify that the cursor section reports an age. Missing state produces `N/A`, and health can pass while sync has stopped.
+
+## Handle a contested charge
+
+When you contest a charge, such as fraud, a duplicate, or a service billed after you cancelled it, keep it out of expenses until the dispute is settled:
+
+1. In Mercury, code the transaction to the account the chart tags `pending-resolution`, then sync. Sync drafts a Journal Entry that moves the amount from the bank account into that account.
+2. Review and submit the draft. The health section `pending resolution, aged` reads the general ledger, so it does not see the charge until the entry is submitted.
+3. If the refund arrives, code it to the same account in Mercury. Sync drafts the reverse entry; submit it and the account returns to zero.
+4. If you lose the dispute, journal the amount out of the account by hand in ERPNext. Use a write-off account when the charge was never owed. Use the expense account the charge belongs to when it turns out it was.
+
+The age counts from the last time the account was empty, and the health section fails once the account has held a balance for over 90 days. Resolve the dispute before then, or journal the amount out. A chart that tags no account has nothing to age, and the section passes.
 
 ## Forecast capital
 
