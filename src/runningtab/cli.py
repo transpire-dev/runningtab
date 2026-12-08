@@ -34,7 +34,7 @@ from icedcoffee_sync.erpnext.accounts import company_abbr, document_name
 from icedcoffee_sync.erpnext.company import UnknownCompanyFieldError
 from icedcoffee_sync.frappe.access import PROBE_DOCTYPE, OrphanProbeDocumentError, SubmitProbe
 from icedcoffee_sync.frappe.client import Client, SiteConfig
-from icedcoffee_sync.frappe.errors import FrappeError, PermissionError_, ValidationError
+from icedcoffee_sync.frappe.errors import FrappeError, PermissionError_, RateLimitError, ValidationError
 
 from runningtab import coa, health
 from runningtab.access import (
@@ -71,6 +71,7 @@ from runningtab.forecast.model import ForecastFileError, load_forecast
 from runningtab.forecast.names import CASH_FORECAST
 from runningtab.forecast.sources import SourceError, ledger_through, maintenance_message, opening_cash
 from runningtab.gl_codes import gl_code_csv
+from runningtab.mercury.backfill import PartyAction, PartyChange, apply_bank_parties, plan_bank_parties
 from runningtab.mercury.categories import (
     CategoryPlan,
     MercuryCategoryWriter,
@@ -88,11 +89,13 @@ from runningtab.mercury.posting import (
     BANK,
     PostingError,
     bank_account_documents,
+    bank_transaction_rows,
     install_bank_accounts,
     install_custom_fields,
+    plain_message,
 )
 from runningtab.mercury.receipts import ReceiptFetcher
-from runningtab.mercury.session import posting_context
+from runningtab.mercury.session import posting_context, read_vendor_site
 from runningtab.mercury.state import (
     RETENTION,
     IngestState,
@@ -2524,3 +2527,87 @@ def vendors_apply(ctx: typer.Context, target: TargetOption, yes: YesOption = Fal
             else:
                 typer.echo(f"refused: the site said no: {reason}")
             raise typer.Exit(code=1) from exc
+
+
+def _party_text(party_type: str, party: str) -> str:
+    return " ".join(part for part in (party_type, party) if part)
+
+
+def _print_party_plan(changes: list[PartyChange]) -> None:
+    """Every bank line the backfill would set or leave, one line each; lines already right are only counted."""
+    for change in changes:
+        wanted = _party_text(change.wanted.party_type, change.wanted.party)
+        line = f"{change.bank_transaction}  {change.transaction_id}"
+        match change.action:
+            case PartyAction.SET:
+                typer.echo(f"  set   {line}  {wanted}")
+            case PartyAction.OTHER:
+                has = _party_text(change.current.party_type, change.current.party) if change.current else ""
+                typer.echo(f"  left  {line}  has {has}, file says {wanted}")
+            case PartyAction.DUPLICATE:
+                typer.echo(f"  left  {line}  more than one bank line")
+            case PartyAction.DRAFT:
+                typer.echo(f"  left  {line}  not submitted")
+            case PartyAction.CANCELLED:
+                typer.echo(f"  left  {line}  cancelled")
+    for action in PartyAction:
+        typer.echo(f"{sum(c.action is action for c in changes):4}  {action}")
+
+
+@vendors_app.command("backfill-bank")
+def vendors_backfill_bank(
+    ctx: typer.Context,
+    target: TargetOption,
+    apply: Annotated[
+        bool, typer.Option("--apply", help="Write the party shown as `set`. Without it, only print the plan.")
+    ] = False,
+    yes: YesOption = False,
+) -> None:
+    """Give the party vendors.toml names to the Bank Transactions already in the ledger.
+
+    Prints the plan first, as the reader. A Bank Transaction that already
+    names a party, is a draft, is cancelled, or is one of several for one
+    Mercury transaction is listed and left. Run it again after adding a name to
+    vendors.toml.
+    """
+    books = _books(ctx)
+    vendors = _books_vendors(books)
+    with MercuryClient(mercury_config(books.site, MERCURY_FOR_TARGET[target])) as mercury:
+        transactions, _, account_ids = read_everything(mercury)
+    config = site_config(books.site, target, readonly=not apply)
+    typer.echo(f"site: {config.url}")
+    with Client(config) as client:
+        site = read_vendor_site(client, vendors)
+        changes = plan_bank_parties(transactions, bank_transaction_rows(client), site, own_account_ids=account_ids)
+        for problem in site.problems:
+            typer.echo(f"problem: {problem}")
+        _print_party_plan(changes)
+        if not apply:
+            return
+        to_set = [c for c in changes if c.action is PartyAction.SET]
+        if not to_set:
+            typer.echo("nothing to set")
+            return
+        _confirm(yes, f"set the party on {len(to_set)} Bank Transactions?")
+        done: list[str] = []
+        refused = False
+        try:
+            for change in to_set:
+                ((_, result),) = apply_bank_parties(client, [change])
+                if result == "set":
+                    done.append(change.bank_transaction)
+                    typer.echo(f"  set   {change.bank_transaction}")
+                else:
+                    refused = True
+                    typer.echo(f"  refused  {change.bank_transaction}  {result}")
+        except (PermissionError_, RateLimitError) as exc:
+            why = (
+                "the site refused the credential"
+                if isinstance(exc, PermissionError_)
+                else "the site is rate limiting us"
+            )
+            typer.echo(f"stopped: {why}: {plain_message(exc.message)}")
+            typer.echo(f"set before it: {', '.join(done) or 'none'}")
+            raise typer.Exit(code=1) from exc
+    if refused:
+        raise typer.Exit(code=1)

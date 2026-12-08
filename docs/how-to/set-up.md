@@ -133,6 +133,15 @@ runningtab vendors apply --target books
 
 `apply` only creates. A Supplier is matched to a vendor by its exact name (case and spacing ignored), and one you made by hand is never renamed, disabled or deleted. A Supplier the file does not name is listed and left. A vendor whose Supplier is disabled, or that has two Suppliers with its name, is a refusal: fix it in the desk and plan again. `plan --require-empty` exits 1 until every vendor has a Supplier.
 
+Bank Transactions posted before `vendors.toml` existed have no party. Print the plan first, as the reader, then apply it as the bot:
+
+```sh
+runningtab vendors backfill-bank --target books
+runningtab vendors backfill-bank --target books --apply
+```
+
+The plan has one `set` line per Bank Transaction that would get a party, and a `left` line for each it will not touch: one that already names another party, is a draft, is cancelled, or is one of several for the same Mercury transaction. `--apply` writes only the `set` lines, after you confirm. Run it again after you add a name to `vendors.toml`.
+
 Continue with [daily reconciliation](daily.md).
 
 ## Rotating a key
