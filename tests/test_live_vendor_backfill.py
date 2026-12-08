@@ -1,0 +1,160 @@
+"""Whether a vendor written on a submitted Journal Entry reaches its ledger rows, on the disposable test site.
+
+Skipped unless RUNNINGTAB_LIVE is set (see `require_live_target` in conftest.py).
+`vendors backfill-entries --apply` saves a submitted entry with only its lines'
+vendor changed and relies on ERPNext to repost the GL rows in a background job.
+No reading of source settles that a REST save of a submitted entry's child
+rows passes ERPNext's after-submit validation, or that the site's worker runs
+the repost; the unit tests' fake site only does what it was taught. This
+proves both, and that the repost leaves every account and amount as it was.
+
+It creates only what it names: the Supplier `runningtab live vendor`, left in
+place for the next run, and one two-line Journal Entry dated today, which it
+cancels and deletes whether or not an assertion fails.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import datetime as dt
+from collections.abc import Iterator
+from decimal import Decimal
+
+import pytest
+from icedcoffee_sync.frappe.client import Client
+from icedcoffee_sync.frappe.errors import FrappeError
+
+from runningtab.dimension import install_vendor_dimension
+from runningtab.mercury.entries import (
+    GL_ENTRY,
+    WRITTEN,
+    EntryGroup,
+    EntryState,
+    EntryVerdict,
+    apply_entry_vendors,
+    half_done,
+    repost_refusals,
+)
+from runningtab.mercury.posting import JOURNAL_ENTRY
+from runningtab.site import is_test_site
+from tests.conftest import live_books, require_live_target
+
+pytestmark = pytest.mark.live_runningtab
+
+SUPPLIER_NAME = "runningtab live vendor"
+
+
+@pytest.fixture
+def admin() -> Iterator[Client]:
+    """The test site's administrator, allowed to submit and cancel the entry this test makes."""
+    config = require_live_target()
+    if not is_test_site(live_books().site, config.url):
+        # Fail, never skip: this test writes to submitted ledger documents.
+        pytest.fail(f"refusing to run against a host not in the books' test_hosts: {config.url}")
+    with Client(dataclasses.replace(config, may_submit=True)) as c:
+        yield c
+
+
+@pytest.fixture
+def company(admin) -> str:
+    rows = admin.list("Company", fields=["name"], limit=2)
+    if len(rows) != 1:
+        pytest.fail(f"expected exactly one company on the test site, found {len(rows)}")
+    return rows[0]["name"]
+
+
+@pytest.fixture
+def supplier(admin) -> str:
+    """The Supplier this test tags with, made on the first run and kept for the next."""
+    rows = admin.list("Supplier", fields=["name"], filters=[["supplier_name", "=", SUPPLIER_NAME]], limit=2)
+    if len(rows) > 1:
+        pytest.fail(f"the test site has {len(rows)} Suppliers named {SUPPLIER_NAME!r}; delete all but one")
+    if rows:
+        return str(rows[0]["name"])
+    created = admin.insert("Supplier", {"supplier_name": SUPPLIER_NAME, "supplier_type": "Company"})
+    return str(created["name"])
+
+
+@pytest.fixture
+def submitted_entry(admin, company) -> Iterator[str]:
+    """A two-line Journal Entry dated today, submitted with no vendor; cancelled and deleted afterwards."""
+    accounts = admin.list(
+        "Account",
+        fields=["name"],
+        filters=[["company", "=", company], ["is_group", "=", 0], ["root_type", "=", "Expense"]],
+        limit=2,
+    )
+    if len(accounts) < 2:
+        pytest.fail("the test site needs two postable expense accounts; run the chart apply live test first")
+    today = dt.date.today().isoformat()
+    created = admin.insert(
+        JOURNAL_ENTRY,
+        {
+            "voucher_type": JOURNAL_ENTRY,
+            "company": company,
+            "posting_date": today,
+            "title": "live-vendor-backfill",
+            "accounts": [
+                {"account": accounts[0]["name"], "debit_in_account_currency": 1, "credit_in_account_currency": 0},
+                {"account": accounts[1]["name"], "debit_in_account_currency": 0, "credit_in_account_currency": 1},
+            ],
+        },
+    )
+    name = str(created["name"])
+    try:
+        admin.submit(admin.get(JOURNAL_ENTRY, name))
+        yield name
+    finally:
+        with contextlib.suppress(FrappeError):
+            admin.cancel(JOURNAL_ENTRY, name)
+        with contextlib.suppress(FrappeError):
+            admin.delete(JOURNAL_ENTRY, name)
+
+
+def _live_rows(admin: Client, entry: str, field: str) -> list[dict]:
+    return admin.list(
+        GL_ENTRY,
+        fields=["name", "account", "debit", "credit", field],
+        filters=[["voucher_type", "=", JOURNAL_ENTRY], ["voucher_no", "=", entry], ["is_cancelled", "=", 0]],
+        limit=100,
+    )
+
+
+def _amounts(rows: list[dict]) -> list[tuple[str, Decimal, Decimal]]:
+    return sorted((str(r["account"]), Decimal(str(r["debit"])), Decimal(str(r["credit"]))) for r in rows)
+
+
+def test_a_vendor_written_on_a_submitted_entry_reaches_its_ledger_rows_unchanged(
+    admin, company, supplier, submitted_entry
+) -> None:
+    report = install_vendor_dimension(admin)
+    field = report.fieldname
+    assert report.editable_after_submit
+    assert repost_refusals(admin, field) == []
+
+    before = _live_rows(admin, submitted_entry, field)
+    assert len(before) == 2
+    assert all(not row.get(field) for row in before)
+
+    doc = admin.get(JOURNAL_ENTRY, submitted_entry)
+    verdict = EntryVerdict(
+        journal_entry=submitted_entry,
+        posting_date=dt.date.fromisoformat(str(doc["posting_date"])),
+        transaction_ids=(),
+        group=EntryGroup.VENDOR,
+        state=EntryState.SET,
+        supplier=supplier,
+        reason="live test",
+        lines=tuple((str(line["name"]), str(line["account"]), "") for line in doc["accounts"]),
+        modified=str(doc["modified"]),
+        ledger_rows=tuple((str(row["name"]), str(row["account"]), "") for row in before),
+    )
+    writes = apply_entry_vendors(admin, [verdict], field, company=company)
+    assert [write.result for write in writes] == [WRITTEN]
+    assert half_done(admin, writes, field) == []
+
+    after = _live_rows(admin, submitted_entry, field)
+    assert len(after) == len(before)
+    assert _amounts(after) == _amounts(before)
+    assert all(row[field] == supplier for row in after)

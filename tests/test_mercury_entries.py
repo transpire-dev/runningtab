@@ -11,12 +11,24 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import itertools
+import json
+from decimal import Decimal
 
 import httpx2
 import pytest
 from icedcoffee_sync.frappe.client import Client
 
-from runningtab.mercury.entries import EntryGroup, EntryState, EntryVerdict, classify_entries
+from runningtab.mercury.entries import (
+    EntryGroup,
+    EntryState,
+    EntryVerdict,
+    EntryWrite,
+    apply_entry_vendors,
+    classify_entries,
+    half_done,
+    repost_refusals,
+)
 from runningtab.mercury.models import Transaction
 from runningtab.mercury.posting import JOURNAL_ENTRY, TRANSACTION_ID_FIELD, PostingContext
 from runningtab.mercury.vouchers import journal_entry
@@ -89,6 +101,8 @@ def submit(
             "voucher_no": name,
             "is_cancelled": 0,
             "account": line["account"],
+            "debit": line["debit_in_account_currency"],
+            "credit": line["credit_in_account_currency"],
             FIELD: vendor,
         }
 
@@ -399,3 +413,276 @@ def test_a_site_without_the_dimension_classifies_without_reading_the_ledger(post
     assert [value for _, _, value in verdict.lines] == ["", ""]
     assert verdict.ledger_rows == ()
     assert requests_for(site, GL_ENTRY) == []
+
+
+# --- whether the site can repost ------------------------------------------------
+
+
+def repost_ready(
+    site: _Site, *, immutable: int = 0, allowed: tuple[str, ...] = (JOURNAL_ENTRY,), allow_on_submit: int = 1
+) -> None:
+    """Accounts Settings and the dimension's Custom Fields as an administrator would find them."""
+    site.documents[("Accounts Settings", "Accounts Settings")] = {
+        "enable_immutable_ledger": immutable,
+        "repost_allowed_types": [{"document_type": doctype} for doctype in allowed],
+    }
+    for doctype in ("Journal Entry Account", GL_ENTRY):
+        site.documents[("Custom Field", f"{doctype}-{FIELD}")] = {
+            "dt": doctype,
+            "fieldname": FIELD,
+            "allow_on_submit": allow_on_submit,
+        }
+
+
+def test_a_site_ready_to_repost_has_no_refusals(ledger, site) -> None:
+    repost_ready(site)
+    assert repost_refusals(ledger, FIELD) == []
+
+
+@pytest.mark.parametrize(
+    ("setup", "words"),
+    [
+        ({"immutable": 1}, "Enable Immutable Ledger"),
+        ({"allowed": ()}, "repost Allowed DocTypes"),
+        ({"allow_on_submit": 0}, "after submit"),
+    ],
+)
+def test_each_repost_precondition_is_its_own_refusal(ledger, site, setup: dict, words: str) -> None:
+    repost_ready(site, **setup)
+    (refusal,) = repost_refusals(ledger, FIELD)
+    assert words in refusal
+
+
+# --- writing the vendor --------------------------------------------------------
+
+COMPANY = "Example Co"
+
+
+def lock_company(site: _Site, closed_through: dt.date | None = None) -> None:
+    """The Company whose Books Closed Through each write re-reads."""
+    site.documents[("Company", COMPANY)] = {
+        "accounts_frozen_till_date": closed_through.isoformat() if closed_through else None,
+        "role_allowed_for_frozen_entries": None,
+    }
+
+
+def apply(ledger, verdicts: list[EntryVerdict]) -> list[EntryWrite]:
+    return apply_entry_vendors(ledger, verdicts, FIELD, company=COMPANY)
+
+
+def puts(site: _Site) -> list[httpx2.Request]:
+    return [r for r in site.requests if r.method == "PUT"]
+
+
+def live_gl_rows(site: _Site, entry: str) -> dict[str, dict]:
+    return {
+        name: doc
+        for (doctype, name), doc in site.documents.items()
+        if doctype == GL_ENTRY and doc["voucher_no"] == entry and doc["is_cancelled"] == 0
+    }
+
+
+def test_apply_sends_every_line_back_with_only_the_vendor_changed(posting_ctx, ledger, site) -> None:
+    lock_company(site)
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
+    read = [dict(line) for line in site.documents[(JOURNAL_ENTRY, "JE-1")]["accounts"]]
+    (write,) = apply(ledger, classify(ledger))
+    assert write.result == "written"
+    (put,) = puts(site)
+    assert put.url.path.endswith("/JE-1")
+    body = json.loads(put.content)
+    assert set(body) == {"accounts", "modified"}
+    assert body["modified"] == "JE-1-modified"
+    assert body["accounts"] == [{**line, FIELD: "Microsoft"} for line in read]
+    assert [line["name"] for line in body["accounts"]] == ["JE-1-line-0", "JE-1-line-1"]
+
+
+def test_apply_reads_the_ledger_rows_before_it_writes(posting_ctx, ledger, site) -> None:
+    lock_company(site)
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
+    expected = sorted(
+        (name, doc["account"], Decimal(str(doc["debit"])), Decimal(str(doc["credit"])))
+        for name, doc in live_gl_rows(site, "JE-1").items()
+    )
+    verdicts = classify(ledger)
+    site.requests.clear()
+    (write,) = apply(ledger, verdicts)
+    assert sorted(write.ledger_before) == expected
+    assert any(amount != 0 for _, _, debit, credit in expected for amount in (debit, credit))
+    gl_reads = [i for i, r in enumerate(site.requests) if r.url.path.replace("%20", " ").endswith(f"/{GL_ENTRY}")]
+    (put_at,) = [i for i, r in enumerate(site.requests) if r.method == "PUT"]
+    assert gl_reads
+    assert max(gl_reads) < put_at
+
+
+def test_only_vendor_to_set_entries_are_written(posting_ctx, ledger, site) -> None:
+    closed = dt.date(2026, 8, 11)
+    lock_company(site, closed)
+    saas = rows()["txn_card_saas"]  # 2026-08-10, inside the closed period
+    submit(site, "JE-SAME", saas, "5204", posting_ctx, vendors=("Microsoft", "Microsoft"))
+    submit(site, "JE-OTHER", saas, "5204", posting_ctx, vendors=("JetBrains", None))
+    submit(
+        site,
+        "JE-HALF",
+        saas,
+        "5204",
+        posting_ctx,
+        vendors=("Microsoft", "Microsoft"),
+        ledger_vendors=("Microsoft", None),
+    )
+    submit(site, "JE-CLOSED", saas, "5204", posting_ctx)
+    submit(site, "JE-PURPOSE", rows()["txn_transfer_out"], "1112", posting_ctx)
+    submit(site, "JE-PERSON", saas, "5204", posting_ctx, linked=False)
+    submit(site, "JE-SET", rows()["txn_card_ai"], "5204", posting_ctx)  # 2026-08-16, open
+    both = vendor_site(suppliers={"Microsoft": "Microsoft", "JetBrains": "JetBrains"})
+    verdicts = classify(ledger, both, lock=LockState(closed_through=closed, bypass_role=None))
+    assert {v.journal_entry: v.state or v.group for v in verdicts} == {
+        "JE-SAME": EntryState.SAME,
+        "JE-OTHER": EntryState.OTHER,
+        "JE-HALF": EntryState.HALF,
+        "JE-CLOSED": EntryState.CLOSED,
+        "JE-PURPOSE": EntryGroup.ON_PURPOSE,
+        "JE-PERSON": EntryGroup.NEEDS_PERSON,
+        "JE-SET": EntryState.SET,
+    }
+    writes = apply(ledger, verdicts)
+    assert [r.url.path.split("/")[-1] for r in puts(site)] == ["JE-SET"]
+    results = {write.verdict.journal_entry: write.result for write in writes}
+    assert results.pop("JE-SET") == "written"
+    assert "written" not in results.values()
+    assert len(results) == 6
+    assert all(write.ledger_before == () for write in writes if write.result != "written")
+
+
+def test_an_entry_changed_since_planning_is_left(posting_ctx, ledger, site) -> None:
+    lock_company(site)
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
+    verdicts = classify(ledger)
+    site.edit_as_a_person(JOURNAL_ENTRY, "JE-1", title="a person's title")
+    (write,) = apply(ledger, verdicts)
+    assert write.result == "changed since it was read; left"
+    assert puts(site) == []
+
+
+def test_an_entry_cancelled_since_planning_is_left(posting_ctx, ledger, site) -> None:
+    lock_company(site)
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
+    verdicts = classify(ledger)
+    # The `modified` check alone would catch a real cancel; this keeps it equal
+    # so the docstatus check is what refuses.
+    site.documents[(JOURNAL_ENTRY, "JE-1")]["docstatus"] = 2
+    (write,) = apply(ledger, verdicts)
+    assert write.result == "changed since it was read; left"
+    assert puts(site) == []
+
+
+def test_an_entry_closed_since_planning_is_left(posting_ctx, ledger, site) -> None:
+    lock_company(site)
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
+    verdicts = classify(ledger)
+    assert only(verdicts).state == EntryState.SET
+    lock_company(site, dt.date(2026, 8, 31))
+    (write,) = apply(ledger, verdicts)
+    assert write.result == "closed since it was planned; left"
+    assert puts(site) == []
+
+
+# --- checking the repost -------------------------------------------------------
+
+
+def repost(site: _Site, entry: str, *, drift: float = 0.0, drop_one: bool = False) -> None:
+    """ERPNext's repost job: the entry's live GL rows replaced by new ones made from its lines as they now stand.
+
+    `drift` adds to the first row's debit and `drop_one` loses the last row,
+    standing in for a repost that went wrong.
+    """
+    for name in live_gl_rows(site, entry):
+        del site.documents[(GL_ENTRY, name)]
+    lines = site.documents[(JOURNAL_ENTRY, entry)]["accounts"]
+    for index, line in enumerate(lines[:-1] if drop_one else lines):
+        site.documents[(GL_ENTRY, f"GL-{entry}-reposted-{index}")] = {
+            "voucher_type": JOURNAL_ENTRY,
+            "voucher_no": entry,
+            "is_cancelled": 0,
+            "account": line["account"],
+            "debit": line["debit_in_account_currency"] + (drift if index == 0 else 0.0),
+            "credit": line["credit_in_account_currency"],
+            FIELD: line.get(FIELD),
+        }
+
+
+def ticking(step: float):
+    """A clock that moves `step` seconds every time it is read."""
+    return itertools.count(0.0, step).__next__
+
+
+def written(posting_ctx, ledger, site) -> list[EntryWrite]:
+    lock_company(site)
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
+    writes = apply(ledger, classify(ledger))
+    assert [write.result for write in writes] == ["written"]
+    return writes
+
+
+def test_half_done_names_entries_whose_ledger_rows_lack_the_vendor(posting_ctx, ledger, site) -> None:
+    writes = written(posting_ctx, ledger, site)
+    # No repost ran: the lines carry the vendor, the GL rows do not.
+    slept: list[float] = []
+    result = half_done(ledger, writes, FIELD, sleep=slept.append, clock=ticking(1000.0))
+    assert result == [(writes[0].verdict, "ledger rows not tagged")]
+    assert slept == []
+
+
+def test_half_done_is_clean_when_the_repost_remakes_the_rows_with_the_same_accounts_and_amounts(
+    posting_ctx, ledger, site
+) -> None:
+    writes = written(posting_ctx, ledger, site)
+    repost(site, "JE-1")
+    assert not {name for name, *_ in writes[0].ledger_before} & set(live_gl_rows(site, "JE-1"))
+    assert half_done(ledger, writes, FIELD, sleep=lambda _s: None, clock=ticking(1000.0)) == []
+
+
+def test_half_done_reports_a_repost_that_tags_the_rows_but_changes_an_amount(posting_ctx, ledger, site) -> None:
+    writes = written(posting_ctx, ledger, site)
+    repost(site, "JE-1", drift=0.01)
+    result = half_done(ledger, writes, FIELD, sleep=lambda _s: None, clock=ticking(1000.0))
+    assert result == [(writes[0].verdict, "ledger rows changed")]
+
+
+def test_half_done_reports_a_repost_that_loses_a_row(posting_ctx, ledger, site) -> None:
+    writes = written(posting_ctx, ledger, site)
+    repost(site, "JE-1", drop_one=True)
+    result = half_done(ledger, writes, FIELD, sleep=lambda _s: None, clock=ticking(1000.0))
+    assert result == [(writes[0].verdict, "ledger rows changed")]
+
+
+def test_half_done_names_an_entry_whose_lines_lost_the_vendor(posting_ctx, ledger, site) -> None:
+    writes = written(posting_ctx, ledger, site)
+    repost(site, "JE-1")
+    for line in site.documents[(JOURNAL_ENTRY, "JE-1")]["accounts"]:
+        line[FIELD] = None
+    result = half_done(ledger, writes, FIELD, sleep=lambda _s: None, clock=ticking(1000.0))
+    assert result == [(writes[0].verdict, "lines not tagged")]
+
+
+def test_half_done_waits_for_a_repost_that_lands_later(posting_ctx, ledger, site) -> None:
+    writes = written(posting_ctx, ledger, site)
+    slept: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        repost(site, "JE-1")
+
+    assert half_done(ledger, writes, FIELD, poll_s=15.0, sleep=sleep, clock=ticking(1.0)) == []
+    assert slept == [15.0]
+
+
+def test_half_done_checks_only_entries_that_were_written(posting_ctx, ledger, site) -> None:
+    lock_company(site)
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
+    verdicts = classify(ledger)
+    site.edit_as_a_person(JOURNAL_ENTRY, "JE-1", title="a person's title")
+    writes = apply(ledger, verdicts)
+    site.requests.clear()
+    assert half_done(ledger, writes, FIELD, sleep=lambda _s: None, clock=ticking(1000.0)) == []
+    assert site.requests == []

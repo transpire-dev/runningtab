@@ -63,7 +63,13 @@ from runningtab.chart import (
     suspense_account,
 )
 from runningtab.coa import Context, PlanChangedError, PruneOutcome
-from runningtab.dimension import DimensionError, DimensionIncompleteError, install_vendor_dimension
+from runningtab.dimension import (
+    DimensionError,
+    DimensionIncompleteError,
+    install_vendor_dimension,
+    missing_dimension_doctypes,
+    vendor_dimension_field,
+)
 from runningtab.doc import render_doc
 from runningtab.forecast.compute import Forecast, compute
 from runningtab.forecast.doctype import install_doctypes, is_installed, write_forecast
@@ -83,7 +89,17 @@ from runningtab.mercury.categories import (
     plan_categories,
 )
 from runningtab.mercury.client import BASE_URLS, MercuryClient, MercuryEnv, MercuryError
-from runningtab.mercury.entries import EntryVerdict, classify_entries
+from runningtab.mercury.entries import (
+    WRITTEN,
+    EntryGroup,
+    EntryState,
+    EntryVerdict,
+    EntryWrite,
+    apply_entry_vendors,
+    classify_entries,
+    half_done,
+    repost_refusals,
+)
 from runningtab.mercury.ingest import IngestReport, read_everything, run_snapshot, run_sync
 from runningtab.mercury.mapping import MappingError, load_mapping
 from runningtab.mercury.posting import (
@@ -2656,3 +2672,168 @@ def vendors_backfill_bank(
             raise typer.Exit(code=1) from exc
     if refused:
         raise typer.Exit(code=1)
+
+
+def _repost_desk(site_url: str) -> str:
+    """The desk's list of Repost Accounting Ledger documents, where a person sees a repost that failed."""
+    return f"{site_url.rstrip('/')}/app/repost-accounting-ledger"
+
+
+def _entry_line(verdict: EntryVerdict, site_url: str) -> str:
+    head = f"{verdict.journal_entry}  {verdict.posting_date.isoformat()}"
+    match verdict.state:
+        case EntryState.SET:
+            return f"  set   {head}  {verdict.supplier}  {len(verdict.lines)} lines"
+        case EntryState.SAME:
+            return f"  same  {head}  {verdict.supplier}"
+        case EntryState.HALF:
+            return f"  left  {head}  {verdict.state.removeprefix('left: ')}  {_repost_desk(site_url)}"
+        case EntryState.OTHER | EntryState.CLOSED:
+            return f"  left  {head}  {verdict.state.removeprefix('left: ')}"
+        case None:
+            return f"  left  {head}  {verdict.reason}"
+
+
+def _print_entry_plan(verdicts: list[EntryVerdict], site_url: str) -> None:
+    """Every submitted entry under its group; the group counts, and the vendor group's state counts, add up."""
+    for group in EntryGroup:
+        members = [verdict for verdict in verdicts if verdict.group is group]
+        typer.echo(f"{group}: {len(members)}")
+        for verdict in members:
+            typer.echo(_entry_line(verdict, site_url))
+        if group is EntryGroup.VENDOR:
+            for state in EntryState:
+                typer.echo(f"{sum(verdict.state is state for verdict in members):4}  {state}")
+    typer.echo(f"{len(verdicts)} submitted entries")
+
+
+def _refuse_unready_dimension(client: Client) -> str:
+    """The vendor field, once the site can take a vendor on a submitted entry; otherwise each reason, and exit 1."""
+    install = "`runningtab vendors install-dimension`"
+    try:
+        field = vendor_dimension_field(client)
+    except DimensionError as exc:
+        typer.echo(f"refused: {exc}")
+        raise typer.Exit(code=1) from exc
+    if field is None:
+        typer.echo(f"refused: the site has no enabled Supplier accounting dimension; run {install} first")
+        raise typer.Exit(code=1)
+    missing = missing_dimension_doctypes(client, field)
+    if missing:
+        typer.echo(f"refused: the {field} field is not yet on {', '.join(missing)}; run {install} again")
+        raise typer.Exit(code=1)
+    refusals = repost_refusals(client, field)
+    for refusal in refusals:
+        typer.echo(f"refused: {refusal}")
+    if refusals:
+        raise typer.Exit(code=1)
+    return field
+
+
+def _stopped(exc: FrappeError, writes: list[EntryWrite]) -> NoReturn:
+    """A run the site ended part way: why, and every entry already written, which no check has seen yet."""
+    if isinstance(exc, PermissionError_):
+        why = "the site refused the credential"
+    elif isinstance(exc, RateLimitError):
+        why = "the site is rate limiting us"
+    else:
+        why = "the site said no"
+    typer.echo(f"stopped: {why}: {plain_message(exc.message)}")
+    done = [write.verdict.journal_entry for write in writes if write.result == WRITTEN]
+    typer.echo(f"written before it: {', '.join(done) or 'none'}")
+    if done:
+        typer.echo("their ledger rows were not checked; run the plan again to see each one's state")
+    raise typer.Exit(code=1) from exc
+
+
+@vendors_app.command("backfill-entries")
+def vendors_backfill_entries(
+    ctx: typer.Context,
+    target: TargetOption,
+    apply: Annotated[
+        bool, typer.Option("--apply", help="Write the vendor on the entries shown as `set`. Without it, only plan.")
+    ] = False,
+    yes: YesOption = False,
+    company: CompanyOption = None,
+) -> None:
+    """Put the vendor on Journal Entries already submitted, as an administrator.
+
+    Prints a plan that accounts for every submitted entry: a vendor to set,
+    blank on purpose, or needs a person. With --apply it writes the vendor on
+    the entries shown as `set` and nothing else, then waits for ERPNext's
+    repost and checks that each entry's ledger rows carry the vendor with every
+    account and amount unchanged. An entry whose repost did not finish is
+    named with the desk page to look at, and the command exits 1.
+
+    Reads every Mercury transaction, so an entry is never judged from part of
+    the bank's history. An entry in a closed period is listed and left.
+    """
+    books = _books(ctx)
+    vendors = _books_vendors(books)
+    config = admin_config(books.site, target)
+    typer.echo(f"site: {config.url}")
+    with Client(config) as client:
+        field, resolved, verdicts = _entry_plan(client, books, vendors, target, company)
+        _print_entry_plan(verdicts, config.url)
+        if not apply:
+            return
+        to_set = [verdict for verdict in verdicts if verdict.state is EntryState.SET]
+        if not to_set:
+            typer.echo("nothing to set")
+            return
+        _confirm(yes, f"write the vendor on {len(to_set)} submitted entries?")
+        writes, unfinished = _apply_entry_plan(client, to_set, field, resolved)
+    if unfinished:
+        typer.echo(f"half done: {len(unfinished)}")
+        for verdict, why in unfinished:
+            typer.echo(f"  half  {verdict.journal_entry}  {why}  {_repost_desk(config.url)}")
+    elif any(write.result == WRITTEN for write in writes):
+        typer.echo("every written entry's ledger rows carry the vendor")
+    if unfinished or any(write.result != WRITTEN for write in writes):
+        raise typer.Exit(code=1)
+
+
+def _entry_plan(
+    client: Client, books: Books, vendors: Vendors, target: Target, company: str | None
+) -> tuple[str, str, list[EntryVerdict]]:
+    """The vendor field, the company, and a verdict for every submitted entry; the site's problems are printed.
+
+    The site's readiness is checked before Mercury is read or any entry is
+    listed, so a site that cannot repost costs one refusal and nothing else.
+    """
+    try:
+        field = _refuse_unready_dimension(client)
+        resolved = company or coa.sole_company(client)
+        with MercuryClient(mercury_config(books.site, MERCURY_FOR_TARGET[target])) as mercury:
+            transactions, _, account_ids = read_everything(mercury)
+        site = read_vendor_site(client, vendors)
+        lock = read_lock(client, resolved)
+        verdicts = classify_entries(client, transactions, site, lock, own_account_ids=account_ids)
+    except coa.NoSoleCompanyError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    except FrappeError as exc:
+        typer.echo(f"refused: the site said no: {plain_message(exc.message)}")
+        raise typer.Exit(code=1) from exc
+    for problem in site.problems:
+        typer.echo(f"problem: {problem}")
+    return field, resolved, verdicts
+
+
+def _apply_entry_plan(
+    client: Client, to_set: list[EntryVerdict], field: str, company: str
+) -> tuple[list[EntryWrite], list[tuple[EntryVerdict, str]]]:
+    """Write each entry in turn, printing what became of it, then wait for the repost and check it."""
+    writes: list[EntryWrite] = []
+    try:
+        for verdict in to_set:
+            (write,) = apply_entry_vendors(client, [verdict], field, company=company)
+            writes.append(write)
+            if write.result == WRITTEN:
+                typer.echo(f"  written  {verdict.journal_entry}")
+            elif write.result.endswith("; left"):
+                typer.echo(f"  left  {verdict.journal_entry}  {write.result.removesuffix('; left')}")
+            else:
+                typer.echo(f"  refused  {verdict.journal_entry}  {write.result}")
+        return writes, half_done(client, writes, field)
+    except FrappeError as exc:
+        _stopped(exc, writes)
