@@ -40,6 +40,7 @@ from collections.abc import Callable, Iterable
 from decimal import Decimal
 from typing import Any
 
+import httpx2
 from icedcoffee_sync.frappe.errors import FrappeError, PermissionError_, RateLimitError, TimestampMismatchError
 
 from runningtab.dimension import dimension_fields
@@ -65,6 +66,8 @@ NOT_SPEND = "not a card charge or reimbursement"
 WRITTEN = "written"
 CHANGED = "changed since it was read; left"
 CLOSED_SINCE = "closed since it was planned; left"
+NOT_WRITTEN = "not written"
+_SERVER_ERROR = 500
 
 LINES_NOT_TAGGED = "lines not tagged"
 ROWS_CHANGED = "ledger rows changed"
@@ -126,6 +129,20 @@ class EntryWrite:
     verdict: EntryVerdict
     result: str
     ledger_before: tuple[tuple[str, str, Decimal, Decimal], ...]
+
+
+class WriteOutcomeUnknownError(RuntimeError):
+    """A write whose answer never came, and the entry could not be read back to see whether it landed.
+
+    `write` carries the ledger rows read before the write, so a person can
+    still compare by hand. Every remaining entry would be no better off, so
+    the run stops here.
+    """
+
+    def __init__(self, write: EntryWrite, reason: str) -> None:
+        super().__init__(f"{write.verdict.journal_entry}: {reason}")
+        self.write = write
+        self.reason = reason
 
 
 def classify_entries(
@@ -394,7 +411,11 @@ def apply_entry_vendors(
 
     A refusal of one entry is that entry's result and the rest go on; a site
     throttling us or refusing the credential ends the run, since every
-    remaining entry would be told the same thing.
+    remaining entry would be told the same thing. A failure before the write
+    is sent leaves the entry `not written`. A write whose answer is a 5xx or
+    a dropped connection may still have been committed, so the entry is read
+    back: its lines say whether it was written, and when that read fails too
+    the run stops with `WriteOutcomeUnknownError`.
     """
     writes: list[EntryWrite] = []
     for verdict in verdicts:
@@ -408,7 +429,9 @@ def apply_entry_vendors(
         except TimestampMismatchError:
             writes.append(EntryWrite(verdict, CHANGED, ()))
         except FrappeError as exc:
-            writes.append(EntryWrite(verdict, plain_message(str(exc)), ()))
+            writes.append(EntryWrite(verdict, plain_message(exc.message), ()))
+        except httpx2.TransportError as exc:
+            writes.append(EntryWrite(verdict, f"{NOT_WRITTEN}: {_transport_reason(exc)}", ()))
     return writes
 
 
@@ -423,8 +446,38 @@ def _write_vendor(admin: Ledger, verdict: EntryVerdict, field: str, company: str
         (str(row.get("name") or ""), *_amounts(row)) for row in _entry_ledger_rows(admin, verdict.journal_entry)
     )
     lines = [{**line, field: verdict.supplier} for line in doc.get("accounts") or ()]
-    admin.update(JOURNAL_ENTRY, verdict.journal_entry, {"accounts": lines, "modified": verdict.modified})
+    try:
+        admin.update(JOURNAL_ENTRY, verdict.journal_entry, {"accounts": lines, "modified": verdict.modified})
+    except FrappeError as exc:
+        # A 4xx is the site refusing this document, and nothing was saved. A
+        # 5xx can come from the proxy after ERPNext committed the save.
+        if exc.status is not None and exc.status < _SERVER_ERROR:
+            raise
+        reason = f"HTTP {exc.status}: {plain_message(exc.message)}"
+        return _read_back(admin, EntryWrite(verdict, WRITTEN, before), field, reason)
+    except httpx2.TransportError as exc:
+        return _read_back(admin, EntryWrite(verdict, WRITTEN, before), field, _transport_reason(exc))
     return EntryWrite(verdict, WRITTEN, before)
+
+
+def _read_back(admin: Ledger, write: EntryWrite, field: str, reason: str) -> EntryWrite:
+    """Whether a write whose answer was lost landed: `written` when the entry's lines now carry the Supplier."""
+    try:
+        doc = admin.get(JOURNAL_ENTRY, write.verdict.journal_entry)
+    except (FrappeError, httpx2.TransportError) as exc:
+        reread = plain_message(exc.message) if isinstance(exc, FrappeError) else _transport_reason(exc)
+        raise WriteOutcomeUnknownError(
+            dataclasses.replace(write, result=f"outcome unknown: {reason}"),
+            f"{reason}; reading the entry back failed: {reread}",
+        ) from exc
+    lines = doc.get("accounts") or []
+    if lines and all(line.get(field) == write.verdict.supplier for line in lines):
+        return write
+    return dataclasses.replace(write, result=f"{NOT_WRITTEN}: {reason}", ledger_before=())
+
+
+def _transport_reason(exc: httpx2.TransportError) -> str:
+    return str(exc) or type(exc).__name__
 
 
 def half_done(
@@ -432,11 +485,11 @@ def half_done(
     written: Iterable[EntryWrite],
     field: str,
     *,
-    timeout_s: float = 900.0,
-    poll_s: float = 15.0,
+    timeout_s: float = 1800.0,
+    poll_s: float = 30.0,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
-) -> list[tuple[EntryVerdict, str]]:
+) -> list[tuple[EntryWrite, str]]:
     """The written entries the repost has not finished, each with what is wrong, once `timeout_s` runs out.
 
     ERPNext reposts in a background job, so this asks again every `poll_s`
@@ -445,34 +498,67 @@ def half_done(
     are compared by (account, debit, credit) and never by name: a repost
     replaces the rows, so their names change. Writes whose result is not
     `WRITTEN` changed nothing and are not checked.
+
+    The default wait outlasts ERPNext's own: v16 runs the repost on the
+    `long` queue with a 1500 s timeout (`repost_accounting_ledger.py`,
+    `_enqueue_repost`). Each poll is two paged lists, the pending entries'
+    lines and their GL rows, however many entries are pending.
     """
     pending = [write for write in written if write.result == WRITTEN]
     deadline = clock() + timeout_s
-    while True:
-        wrong = [(write, _what_is_wrong(admin, write, field)) for write in pending]
-        wrong = [(write, why) for write, why in wrong if why]
+    while pending:
+        wrong = _what_is_wrong(admin, pending, field)
         if not wrong:
             return []
         if clock() >= deadline:
-            return [(write.verdict, why) for write, why in wrong]
+            return wrong
         pending = [write for write, _ in wrong]
         sleep(poll_s)
+    return []
 
 
-def _what_is_wrong(admin: Ledger, write: EntryWrite, field: str) -> str:
-    """Each thing wrong with a written entry, joined by "; "; empty when it is tagged with its amounts intact."""
-    supplier = write.verdict.supplier
-    lines = admin.get(JOURNAL_ENTRY, write.verdict.journal_entry).get("accounts") or []
-    rows = list(_entry_ledger_rows(admin, write.verdict.journal_entry, field))
-    reasons = []
-    if not lines or any(line.get(field) != supplier for line in lines):
-        reasons.append(LINES_NOT_TAGGED)
-    before = collections.Counter((account, debit, credit) for _, account, debit, credit in write.ledger_before)
-    if collections.Counter(_amounts(row) for row in rows) != before:
-        reasons.append(ROWS_CHANGED)
-    if not rows or any(row.get(field) != supplier for row in rows):
-        reasons.append(ROWS_NOT_TAGGED)
-    return "; ".join(reasons)
+def _what_is_wrong(admin: Ledger, pending: list[EntryWrite], field: str) -> list[tuple[EntryWrite, str]]:
+    """Each pending entry not yet done, with each thing wrong joined by "; ".
+
+    A line counts as tagged only when it is one of the lines the plan read
+    and it carries the Supplier, so a line a paged read skipped reads as not
+    tagged and is asked about again on the next poll.
+    """
+    names = [write.verdict.journal_entry for write in pending]
+    vendor_of_line: dict[tuple[str, str], str] = {}
+    for row in admin.iter_all(
+        JOURNAL_ENTRY,
+        # Frappe's v2 list returns one row per child row for `accounts.*`
+        # fields; an un-aliased child `name` would overwrite the entry's.
+        fields=["name as entry", "accounts.name as line", f"accounts.{field} as vendor"],
+        filters=[["name", "in", names]],
+        order_by=PAGE_ORDER,
+    ):
+        vendor_of_line[(str(row.get("entry") or ""), str(row.get("line") or ""))] = str(row.get("vendor") or "")
+    rows_of: dict[str, list[dict[str, Any]]] = {}
+    for row in admin.iter_all(
+        GL_ENTRY,
+        fields=["name", "account", "debit", "credit", "voucher_no", field],
+        filters=[["voucher_type", "=", JOURNAL_ENTRY], ["voucher_no", "in", names], ["is_cancelled", "=", 0]],
+        order_by=PAGE_ORDER,
+    ):
+        rows_of.setdefault(str(row.get("voucher_no") or ""), []).append(row)
+    wrong = []
+    for write in pending:
+        entry, supplier = write.verdict.journal_entry, write.verdict.supplier
+        lines = [line for line, _, _ in write.verdict.lines]
+        rows = rows_of.get(entry, [])
+        reasons = []
+        if not lines or any(vendor_of_line.get((entry, line)) != supplier for line in lines):
+            reasons.append(LINES_NOT_TAGGED)
+        before = collections.Counter((account, debit, credit) for _, account, debit, credit in write.ledger_before)
+        if collections.Counter(_amounts(row) for row in rows) != before:
+            reasons.append(ROWS_CHANGED)
+        if not rows or any(row.get(field) != supplier for row in rows):
+            reasons.append(ROWS_NOT_TAGGED)
+        if reasons:
+            wrong.append((write, "; ".join(reasons)))
+    return wrong
 
 
 def _entry_ledger_rows(ledger: Ledger, entry: str, *fields: str) -> Iterable[dict[str, Any]]:
