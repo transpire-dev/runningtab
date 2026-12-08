@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import pathlib
+import shutil
 from decimal import Decimal
 
 import httpx2
@@ -19,6 +20,8 @@ from runningtab.mercury.ingest import BalanceCheck, IngestReport
 from runningtab.mercury.state import IngestState
 from runningtab.mercury.vouchers import Unneeded
 from runningtab.site import Target
+from tests.conftest import EXAMPLE_BOOKS_DIR, VENDORS_TOML
+from tests.test_mercury_ingest import _Bank, _mercury_for
 from tests.test_mercury_posting import _Site
 
 runner = CliRunner()
@@ -220,3 +223,76 @@ def test_an_ingest_that_cannot_see_the_lock_refuses_by_name_and_posts_nothing(
     assert "refused: the bot credential cannot see Books Closed Through" in result.output
     assert "runningtab access provision --profile bot" in result.output
     assert [r.method for r in site.requests if r.method != "GET"] == []
+
+
+# --- the vendor vocabulary on the command line -----------------------------
+
+
+def _books_with(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, vendors_toml: str) -> None:
+    books = tmp_path / "books"
+    shutil.copytree(EXAMPLE_BOOKS_DIR, books)
+    (books / "vendors.toml").write_text(vendors_toml, encoding="utf-8")
+    monkeypatch.setenv("RUNNINGTAB_BOOKS", str(books))
+
+
+def _use_fakes(site: _Site, bank: _Bank, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = SiteConfig(url="https://x.test", api_key="k", api_secret="s", may_submit=True)  # noqa: S106
+    monkeypatch.setattr(cli, "ingest_config", lambda books_site, target: config)
+    monkeypatch.setattr(cli, "Client", lambda cfg: Client(cfg, transport=httpx2.MockTransport(site.handler)))
+    monkeypatch.setattr(cli, "mercury_config", lambda books_site, env: None)
+    monkeypatch.setattr(cli, "MercuryClient", lambda cfg: _mercury_for(bank))
+
+
+def test_a_malformed_vendors_file_refuses_before_any_request(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _books_with(
+        tmp_path,
+        monkeypatch,
+        '[vendors.Microsoft]\ncard = ["cp_workspace"]\n\n[vendors.JetBrains]\ncard = ["cp_workspace"]\n',
+    )
+    site, bank = _Site(), _Bank()
+    _use_fakes(site, bank, monkeypatch)
+    result = runner.invoke(
+        app,
+        ["mercury", "snapshot", "--env", "sandbox", "--target", "test", "--state", str(tmp_path / "state.json")],
+    )
+    assert result.exit_code == 2
+    assert "cp_workspace" in result.output
+    assert "--books" in result.output
+    assert site.requests == []
+    assert bank.requests == []
+
+
+def test_vendors_unlisted_reads_only_mercury(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _books_with(tmp_path, monkeypatch, '[vendors.Microsoft]\ncard = ["cp_workspace"]\n')
+    site, bank = _Site(), _Bank()
+    _use_fakes(site, bank, monkeypatch)
+    result = runner.invoke(app, ["vendors", "unlisted", "--target", "test"])
+    assert result.exit_code == 1, result.output
+    assert "card name not listed: JetBrains  id cp_jetbrains" in result.output
+    assert "unlisted     1" in result.output
+    assert site.requests == []
+    assert bank.requests
+
+
+def test_vendors_unlisted_says_so_when_everything_is_listed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _books_with(tmp_path, monkeypatch, VENDORS_TOML)
+    _use_fakes(_Site(), _Bank(), monkeypatch)
+    result = runner.invoke(app, ["vendors", "unlisted", "--target", "test"])
+    assert result.exit_code == 0, result.output
+    assert "every spend name is in vendors.toml" in result.output
+
+
+def test_vendors_unlisted_without_a_file_says_so(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    books = tmp_path / "books"
+    shutil.copytree(EXAMPLE_BOOKS_DIR, books)
+    monkeypatch.setenv("RUNNINGTAB_BOOKS", str(books))
+    bank = _Bank()
+    _use_fakes(_Site(), bank, monkeypatch)
+    result = runner.invoke(app, ["vendors", "unlisted", "--target", "test"])
+    assert result.exit_code == 1
+    assert "no vendors.toml in" in result.output
+    assert bank.requests == []

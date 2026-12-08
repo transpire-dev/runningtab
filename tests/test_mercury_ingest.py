@@ -14,6 +14,7 @@ import pytest
 from icedcoffee_sync.frappe.client import Client, SiteConfig
 from icedcoffee_sync.frappe.errors import PermissionError_, RateLimitError
 
+from runningtab import cli
 from runningtab.mercury.client import MercuryClient, MercuryEnv, config_for
 from runningtab.mercury.ingest import (
     IngestReport,
@@ -31,6 +32,7 @@ from runningtab.mercury.session import read_vendor_site
 from runningtab.mercury.state import IngestState, NoCursorError, StaleCursorError
 from runningtab.mercury.vouchers import Unneeded
 from runningtab.period.lock import LockState
+from runningtab.vendors import Gap, parse_vendors
 from tests.conftest import all_transactions, by_id, example_vendors, payload, transactions_from
 from tests.test_mercury_posting import _Site
 
@@ -1311,3 +1313,108 @@ def test_a_snapshot_with_no_lock_known_drafts_the_voucher_as_before(mercury, led
     report = run_snapshot(mercury, ledger, posting_ctx, state, now=NOW)
     assert len(report.drafted) == len(VOUCHER_ROWS)
     assert report.closed == []
+
+
+# --- the vendor vocabulary ------------------------------------------------
+
+MICROSOFT_ONLY = """\
+[vendors.Microsoft]
+card = ["cp_workspace"]
+"""
+
+
+def _install_vendor_dimension(site: _Site) -> None:
+    site.documents[("Accounting Dimension", "Supplier")] = {
+        "document_type": "Supplier",
+        "fieldname": "vendor",
+        "disabled": 0,
+    }
+    for doctype in ("Journal Entry Account", "GL Entry"):
+        site.documents[("Custom Field", f"{doctype}-vendor")] = {"dt": doctype, "fieldname": "vendor"}
+
+
+def _vendor_ctx(posting_ctx, ledger, vendors=None):
+    return dataclasses.replace(posting_ctx, vendor_site=read_vendor_site(ledger, vendors or example_vendors()))
+
+
+def test_a_run_without_vendors_reports_exactly_as_before(
+    mercury, ledger, posting_ctx, state, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert posting_ctx.vendor_site is None
+    report = run_snapshot(mercury, ledger, posting_ctx, state, now=NOW)
+    assert report.unlisted == []
+    assert report.awaiting_party == []
+    capsys.readouterr()
+    cli._print_report(report, "https://example.test")
+    output = capsys.readouterr().out
+    assert "unlisted" not in output
+    assert "party " not in output
+    assert not any(owner == "vendors" for owner, _ in report.attention)
+
+
+def test_an_unlisted_card_name_is_reported_and_fails_the_run(
+    mercury, ledger, site, posting_ctx, state, capsys: pytest.CaptureFixture[str]
+) -> None:
+    site.documents[("Supplier", "Microsoft")] = {"supplier_name": "Microsoft", "disabled": 0}
+    _install_vendor_dimension(site)
+    vendors = parse_vendors(MICROSOFT_ONLY, source="vendors.toml")
+    report = run_snapshot(mercury, ledger, _vendor_ctx(posting_ctx, ledger, vendors), state, now=NOW)
+    (item,) = report.unlisted
+    assert (item.gap, item.name, item.counterparty_id) == (Gap.CARD_NAME, "JetBrains", "cp_jetbrains")
+    assert item.transaction_ids == ("txn_card_ai",)
+    assert report.needs_attention
+    cli._print_report(report, "https://example.test")
+    output = capsys.readouterr().out
+    assert "card name not listed: JetBrains  id cp_jetbrains" in output
+    assert "unlisted     1  (spend vendors.toml does not name; no vendor is guessed -- add it to the file)" in output
+
+
+def test_missing_setup_is_said_and_no_vendor_is_written(mercury, ledger, site, posting_ctx, state) -> None:
+    # Suppliers are there, the dimension is not.
+    for name in ("Microsoft", "JetBrains"):
+        site.documents[("Supplier", name)] = {"supplier_name": name, "disabled": 0}
+    report = run_snapshot(mercury, ledger, _vendor_ctx(posting_ctx, ledger), state, now=NOW)
+    (line,) = [reason for owner, reason in report.attention if owner == "vendors" and "install-dimension" in reason]
+    assert "drafts carry no vendor" in line
+    assert all("vendor" not in row for row in voucher_for(site, "txn_card_saas")["accounts"])
+
+
+def test_a_missing_supplier_is_said_and_the_new_bank_line_has_no_party(
+    mercury, ledger, site, posting_ctx, state
+) -> None:
+    _install_vendor_dimension(site)
+    report = run_snapshot(mercury, ledger, _vendor_ctx(posting_ctx, ledger), state, now=NOW)
+    lines = [reason for owner, reason in report.attention if owner == "vendors" and "Microsoft" in reason]
+    assert len(lines) == 1
+    assert "runningtab vendors apply" in lines[0]
+    assert "party" not in bank_rows(site)["txn_card_saas"]
+    assert "party_type" not in bank_rows(site)["txn_card_saas"]
+
+
+def test_existing_rows_without_their_party_are_counted_not_written(mercury, ledger, site, posting_ctx, state) -> None:
+    run_snapshot(mercury, ledger, posting_ctx, state, now=NOW)
+    (name,) = [
+        key
+        for (doctype, key), doc in site.documents.items()
+        if doctype == "Bank Transaction" and doc["mercury_transaction_id"] == "txn_card_saas"
+    ]
+    site.documents[("Supplier", "Microsoft")] = {"supplier_name": "Microsoft", "disabled": 0}
+    site.requests.clear()
+    report = run_snapshot(mercury, ledger, _vendor_ctx(posting_ctx, ledger), state, now=NOW)
+    assert report.awaiting_party == [name]
+    assert not any(b"party" in request.content for request in site.requests if request.method in ("PUT", "POST"))
+    assert "party" not in bank_rows(site)["txn_card_saas"]
+
+
+def test_two_bank_lines_for_one_transaction_is_an_attention_line_not_a_failed_run(
+    mercury, ledger, site, posting_ctx, state
+) -> None:
+    site.documents[("Supplier", "Microsoft")] = {"supplier_name": "Microsoft", "disabled": 0}
+    _install_vendor_dimension(site)
+    ctx = _vendor_ctx(posting_ctx, ledger)
+    run_snapshot(mercury, ledger, ctx, state, now=NOW)
+    twin = dict(bank_rows(site)["txn_card_saas"])
+    site.documents[("Bank Transaction", "BT-TWIN")] = twin
+    report = run_sync(mercury, ledger, ctx, state, now=NOW)
+    assert report.awaiting_party == []
+    assert any(owner == "vendors" and "more than one document" in reason for owner, reason in report.attention)

@@ -19,6 +19,8 @@ Sync exits `1` whenever it wants a person, even when posting work completed. Rea
 - `delete`: Obsolete draft proposals, each linked for review and deletion.
 - `ATTENTION`: Rows requiring a decision, with the reason.
 - `closed`: Rows dated in a closed quarter; they receive no draft voucher and need the quarter reopened. See [Close a quarter](close-a-quarter.md).
+- `unlisted`: Spend whose name `vendors.toml` does not list. See [Name a vendor](#name-a-vendor).
+- `party`: Existing Bank Transactions still waiting for the party `vendors.toml` gives them.
 - `balance`: Each account’s summed settled transactions compared with Mercury’s `currentBalance`; investigate differences.
 
 Use `runningtab <command> --help` for command options.
@@ -46,6 +48,31 @@ runningtab mercury sync --env production --target books
 The next sync carries the hint to the Bank Transaction. Review new proposals and attention items.
 
 You can also code during reconciliation. A reconciled Bank Transaction, or one whose voucher carries its Mercury transaction id, stops appearing as `uncoded`.
+
+## Name a vendor
+
+A books directory with a `vendors.toml` records each payment's vendor. Sync never guesses one: a payment whose name the file does not list keeps a blank vendor, and the `unlisted` block says why. Each line names a gap and the rows it covers:
+
+```sh
+runningtab vendors unlisted --target books
+```
+
+The command reads Mercury only, needs no ledger setup, and exits `1` while anything is unlisted. Each line shows what to add to `vendors.toml`:
+
+- `card name not listed`: Paste the `id` under the vendor's `card` list, or add a new `[vendors.<name>]` table.
+- `reimbursement name not listed`: Paste the merchant name under the vendor's `reimbursement` list.
+- `reimbursement memo names no merchant`: The memo lacks the `Reimbursement for expense at <merchant>` text. Fix the memo in Mercury.
+- `person not in [people]`: Add the `id` to `[people]` with the person's `party_type` and `party`, created by hand in ERPNext.
+
+Lines marked `vendors` under `ATTENTION` report setup the site lacks, each with its fix. A missing Supplier needs `runningtab vendors apply`; a missing dimension needs `runningtab vendors install-dimension`. Until it is fixed, the vendor stays blank.
+
+After editing the file, create the new Suppliers:
+
+```sh
+runningtab vendors apply --target books
+```
+
+Then run both backfills that `runningtab vendors --help` lists: one fills the party on existing Bank Transactions, the other the vendor on entries already drafted or submitted. Sync carries the vendor on new rows.
 
 ## Check health
 
