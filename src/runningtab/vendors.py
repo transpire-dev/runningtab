@@ -189,6 +189,42 @@ def load_vendors(path: pathlib.Path) -> Vendors | None:
     return parse_vendors(path.read_text(encoding="utf-8"), source=str(path))
 
 
+@dataclasses.dataclass(frozen=True)
+class VendorSite:
+    """What the site holds that vendor logic asks about, read once per run.
+
+    `suppliers` maps a vendor to its Supplier document's name; `dimension_field`
+    is the vendor dimension's fieldname once it is enabled and present on every
+    doctype that carries it, else None; `people_present` is the `[people]`
+    parties whose records exist. `problems` is one line per gap, each naming its
+    fix. A gap never fails a run: what it blocks is left blank.
+    """
+
+    vendors: Vendors
+    suppliers: Mapping[str, str]
+    dimension_field: str | None
+    people_present: frozenset[Party]
+    problems: tuple[str, ...]
+
+    def supplier_for(self, transaction: Transaction) -> str | None:
+        """The Supplier document a row's vendor is, or None when the vendor or its Supplier is unknown."""
+        vendor = self.vendors.vendor_for(transaction)
+        return self.suppliers.get(vendor) if vendor is not None else None
+
+    def party_for(self, transaction: Transaction) -> Party | None:
+        """The party a row's bank line names.
+
+        A reimbursement paid its person, never the merchant, so its party is
+        that person when their record is on the site and otherwise None.
+        Any other row's party is its vendor's Supplier.
+        """
+        if transaction.kind == REIMBURSEMENT_KIND:
+            person = self.vendors.person_for(transaction)
+            return person if person in self.people_present else None
+        supplier = self.supplier_for(transaction)
+        return Party("Supplier", supplier) if supplier is not None else None
+
+
 class Gap(enum.StrEnum):
     """What a spend row names that `vendors.toml` does not."""
 

@@ -7,17 +7,24 @@ payloads alone.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import Any
+
 from icedcoffee_sync.erpnext.accounts import read_chart
 from icedcoffee_sync.frappe.client import Client
+from icedcoffee_sync.frappe.errors import PermissionError_
 
 from runningtab.chart import ChartEntry, pending_resolution_account
 from runningtab.coa import sole_company
+from runningtab.dimension import DimensionError, missing_dimension_doctypes, vendor_dimension_field
 from runningtab.mercury.client import MercuryClient
 from runningtab.mercury.mapping import Mapping, MappingError, validate_against_chart
-from runningtab.mercury.posting import PostingContext
+from runningtab.mercury.posting import PAGE_ORDER, PostingContext
 from runningtab.mercury.vouchers import Chart
 from runningtab.period.lock import read_visible_lock
 from runningtab.site import Profile
+from runningtab.suppliers import SupplierPlan, plan_suppliers, read_suppliers
+from runningtab.vendors import Party, Vendors, VendorSite
 
 
 def posting_context(
@@ -28,6 +35,7 @@ def posting_context(
     bot_user: str,
     mercury: MercuryClient | None = None,
     company: str | None = None,
+    vendors: Vendors | None = None,
 ) -> PostingContext:
     """Everything a Bank Transaction needs that is not on the transaction.
 
@@ -69,4 +77,98 @@ def posting_context(
         chart=Chart.load(accounts, pending_resolution=pending.number if pending is not None else None),
         mercury_account_names=mercury_names,
         lock=lock,
+        vendor_site=read_vendor_site(ledger, vendors) if vendors is not None else None,
+    )
+
+
+_NO_PERMISSION = "the books bot cannot read {what}; run `runningtab access provision`"
+
+
+def _read_or_problem[**P](
+    read: Callable[P, Any], what: str, problems: list[str], *args: P.args, **kwargs: P.kwargs
+) -> Any | None:
+    """The result of `read(*args, **kwargs)`, or None with a problem line when the bot may not read `what`."""
+    try:
+        return read(*args, **kwargs)
+    except PermissionError_:
+        problems.append(_NO_PERMISSION.format(what=what))
+        return None
+
+
+def _read_dimension_field(ledger: Client, problems: list[str]) -> str | None:
+    """The vendor dimension's fieldname when it is enabled and its fields exist on every doctype, else None.
+
+    The site's API silently drops a field its doctype lacks, so an enabled
+    dimension row alone does not mean a vendor can be written.
+    """
+    install = "`runningtab vendors install-dimension` as an administrator"
+    try:
+        field = vendor_dimension_field(ledger)
+        missing = missing_dimension_doctypes(ledger, field) if field is not None else []
+    except DimensionError as error:
+        problems.append(f"{error}; drafts carry no vendor")
+        return None
+    except PermissionError_:
+        problems.append(_NO_PERMISSION.format(what="the vendor dimension"))
+        return None
+    if field is None:
+        problems.append(f"no enabled Supplier accounting dimension, so drafts carry no vendor; run {install}")
+        return None
+    if missing:
+        problems.append(
+            f"the vendor dimension's {field!r} field is missing on {', '.join(missing)}, so drafts carry no "
+            f"vendor; the setup is incomplete, re-run {install}"
+        )
+        return None
+    return field
+
+
+def _list_names(ledger: Client, doctype: str) -> list[dict[str, Any]]:
+    return list(ledger.iter_all(doctype, fields=["name"], order_by=PAGE_ORDER))
+
+
+def _read_people(ledger: Client, vendors: Vendors, problems: list[str]) -> frozenset[Party]:
+    """The `[people]` parties whose records exist on the site, with a problem line for each that does not."""
+    wanted = sorted(set(vendors.people.values()), key=lambda party: (party.party_type, party.party))
+    present: set[Party] = set()
+    for party_type in sorted({party.party_type for party in wanted}):
+        rows = _read_or_problem(
+            _list_names,
+            f"the {party_type} doctype",
+            problems,
+            ledger,
+            party_type,
+        )
+        if rows is None:
+            continue
+        names = {str(row["name"]) for row in rows}
+        for party in wanted:
+            if party.party_type != party_type:
+                continue
+            if party.party in names:
+                present.add(party)
+            else:
+                problems.append(f"{party_type} {party.party} is not on the site; a person creates it in the desk")
+    return frozenset(present)
+
+
+def read_vendor_site(ledger: Client, vendors: Vendors) -> VendorSite:
+    """Everything the vendor logic needs from the site, read once so no later step asks again.
+
+    Missing setup is a problem line, never an error: posting carries on and
+    leaves the vendor blank where it cannot be established.
+    """
+    problems: list[str] = []
+    rows = _read_or_problem(lambda: read_suppliers(ledger), "the Supplier doctype", problems)
+    plan = plan_suppliers(vendors, rows) if rows is not None else SupplierPlan((), {}, (), ())
+    problems.extend(f"{vendor} has no Supplier on the site; run `runningtab vendors apply`" for vendor in plan.creates)
+    problems.extend(plan.refusals)
+    dimension_field = _read_dimension_field(ledger, problems)
+    people = _read_people(ledger, vendors, problems)
+    return VendorSite(
+        vendors=vendors,
+        suppliers=dict(plan.present),
+        dimension_field=dimension_field,
+        people_present=people,
+        problems=tuple(problems),
     )

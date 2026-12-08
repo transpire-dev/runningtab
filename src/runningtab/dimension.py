@@ -67,7 +67,7 @@ def vendor_dimension_field(ledger: Ledger) -> str | None:
     return str(enabled[0]["fieldname"]) if enabled else None
 
 
-def _dimension_fields(ledger: Ledger, fieldname: str) -> dict[str, dict]:
+def dimension_fields(ledger: Ledger, fieldname: str) -> dict[str, dict]:
     found: dict[str, dict] = {}
     for doctype in DIMENSION_DOCTYPES:
         rows = ledger.list(
@@ -79,6 +79,12 @@ def _dimension_fields(ledger: Ledger, fieldname: str) -> dict[str, dict]:
         if rows:
             found[doctype] = rows[0]
     return found
+
+
+def missing_dimension_doctypes(ledger: Ledger, fieldname: str) -> list[str]:
+    """The doctypes the dimension's Custom Field has not yet reached, in `DIMENSION_DOCTYPES` order."""
+    fields = dimension_fields(ledger, fieldname)
+    return [doctype for doctype in DIMENSION_DOCTYPES if doctype not in fields]
 
 
 def install_vendor_dimension(
@@ -118,7 +124,7 @@ def install_vendor_dimension(
 
     deadline = clock() + timeout_s
     while True:
-        fields = _dimension_fields(admin, fieldname)
+        fields = dimension_fields(admin, fieldname)
         missing = [doctype for doctype in DIMENSION_DOCTYPES if doctype not in fields]
         if not missing:
             break

@@ -49,6 +49,7 @@ from runningtab.period.lock import LockState
 if TYPE_CHECKING:
     # Annotation only: `runningtab.mercury.vouchers` imports this module.
     from runningtab.mercury.vouchers import Chart
+    from runningtab.vendors import VendorSite
 
 BANK_TRANSACTION = "Bank Transaction"
 # Not written here -- `runningtab.mercury.vouchers` drafts the voucher -- but named
@@ -191,6 +192,8 @@ class PostingContext:
     chart: Chart
     mercury_account_names: dict[str, str] = dataclasses.field(default_factory=dict)
     lock: LockState = dataclasses.field(default_factory=lambda: LockState(closed_through=None, bypass_role=None))
+    # None when the books directory has no `vendors.toml`.
+    vendor_site: VendorSite | None = None
 
     def link(self, number: str) -> str:
         """The ERPNext document name for a chart account number."""
