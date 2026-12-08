@@ -293,7 +293,7 @@ def period_status(
 
 
 def closed_periods_check(report: StatusReport) -> health.Check:
-    """`runningtab health`'s sixth section: the same report `period status` prints, as one named `Check`."""
+    """`runningtab health`'s seventh section: the same report `period status` prints, as one named `Check`."""
     key, title = "closed-periods", "closed periods"
     if not report.problems:
         summary = (
