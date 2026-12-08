@@ -363,8 +363,17 @@ def pending_resolution_account(entries: list[ChartEntry]) -> DesiredAccount | No
     return next((entry.account for entry in entries if entry.pending_resolution), None)
 
 
+# Account types ERPNext posts to only with a party on the line. The entry
+# drafted for a disputed charge carries none, so ERPNext would refuse it.
+_PARTY_ACCOUNT_TYPES = frozenset({"Receivable", "Payable"})
+
+
 def _check_pending_resolution(entries: list[ChartEntry]) -> None:
-    """At most one account is tagged `pending-resolution`; it is postable and offered against bank lines."""
+    """At most one account is tagged `pending-resolution`; its drafted entry can post to it.
+
+    That means a postable asset, offered against bank lines, whose account
+    type does not demand a party the drafted entry does not carry.
+    """
     tagged = [entry for entry in entries if entry.pending_resolution]
     if len(tagged) > 1:
         numbers = ", ".join(entry.account.number for entry in tagged)
@@ -379,6 +388,18 @@ def _check_pending_resolution(entries: list[ChartEntry]) -> None:
             raise ChartError(
                 f"account {number} carries both {PENDING_RESOLUTION_TAG!r} and {NO_BANK_LINE_TAG!r}; "
                 f"a disputed charge is coded against a bank line, so it cannot be an account no bank line reaches"
+            )
+        if entry.account.root_type != "Asset":
+            raise ChartError(
+                f"account {number} is tagged {PENDING_RESOLUTION_TAG!r} but has root_type "
+                f"{entry.account.root_type!r}; expected 'Asset': a charge the company expects back is money "
+                f"owed to it"
+            )
+        if entry.account.account_type in _PARTY_ACCOUNT_TYPES:
+            raise ChartError(
+                f"account {number} is tagged {PENDING_RESOLUTION_TAG!r} but has account type "
+                f"{entry.account.account_type!r}; ERPNext refuses a line on it without a party, and the "
+                f"entry drafted for a disputed charge carries none"
             )
 
 

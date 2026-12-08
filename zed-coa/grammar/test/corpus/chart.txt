@@ -139,7 +139,7 @@ Account carrying the pending-resolution flag alone
 Account carrying an account type and the pending-resolution flag
 ====================
 
-    1144 Disputed Charges [Receivable, pending-resolution]
+    1144 Disputed Charges [Temporary, pending-resolution]
 
 ---
 
