@@ -509,6 +509,37 @@ def test_a_child_field_named_name_overwrites_the_parents_unless_aliased(posting_
     assert [(row["entry"], row["line"]) for row in aliased] == [("JE-1", "JE-1-line-0"), ("JE-1", "JE-1-line-1")]
 
 
+def test_a_joined_read_paged_across_an_entrys_lines_returns_every_line_once_in_order(site, ledger) -> None:
+    for entry in ("JE-1", "JE-2"):
+        site.documents[(JOURNAL_ENTRY, entry)] = {
+            "docstatus": 1,
+            "accounts": [{"name": f"{entry}-line-{position}", "idx": position} for position in (4, 2, 5, 1, 3)],
+        }
+    rows_read = list(
+        ledger.iter_all(
+            JOURNAL_ENTRY,
+            fields=["name as entry", "accounts.name as line"],
+            filters=[["docstatus", "=", 1]],
+            order_by="name asc, accounts.idx asc",
+            page_size=3,
+        )
+    )
+    assert [(row["entry"], row["line"]) for row in rows_read] == [
+        (entry, f"{entry}-line-{position}") for entry in ("JE-1", "JE-2") for position in range(1, 6)
+    ]
+
+
+def test_the_joined_reads_order_by_the_parent_and_the_childs_position(posting_ctx, ledger, site) -> None:
+    ledger_of(site, 1, posting_ctx)
+    classify(ledger)
+    joined = [
+        r.url.params["order_by"]
+        for r in site.requests
+        if r.method == "GET" and any("." in field for field in json.loads(r.url.params["fields"]))
+    ]
+    assert sorted(joined) == ["name asc, accounts.idx asc", "name asc, payment_entries.idx asc"]
+
+
 # --- whether the site can repost ------------------------------------------------
 
 

@@ -204,16 +204,22 @@ class _Site:
         filters = json.loads(request.url.params.get("filters", "[]"))
         fields = json.loads(request.url.params.get("fields", '["name"]'))
         wanted = {f[0]: f[2] for f in filters}
+        order_by = request.url.params.get("order_by", "")
         rows = []
+        joined: list[tuple[list[Any], dict[str, Any]]] = []
         for (dt_, name), doc in self.documents.items():
             if dt_ != doctype or not all(doc.get(k) == v for k, v in wanted.items()):
                 continue
             if any("." in _field_expression(field) for field in fields):
-                rows.extend(self._joined_rows(name, doc, fields))
+                joined.extend(self._joined_rows(name, doc, fields, order_by))
                 continue
             row = {"name": name, "docstatus": doc.get("docstatus", 0)}
             row.update({field: doc.get(field) for field in fields if field not in row})
             rows.append(row)
+        # A joined read comes back in `order_by` order, sorted stably, so rows
+        # the order leaves tied keep the order the site stored them in -- the
+        # order a real database is free to change between pages.
+        rows.extend(row for _, row in sorted(joined, key=lambda pair: pair[0]))
         # `limit` and `start` are honoured so a paging reader is actually
         # paged here. Ignoring them would hand `iter_all` every row on its
         # first request, and a caller that had forgotten to page would pass
@@ -226,7 +232,9 @@ class _Site:
             self.after_reading.pop(doctype)(self)
         return response
 
-    def _joined_rows(self, name: str, doc: dict[str, Any], fields: list[str]) -> list[dict[str, Any]]:
+    def _joined_rows(
+        self, name: str, doc: dict[str, Any], fields: list[str], order_by: str
+    ) -> list[tuple[list[Any], dict[str, Any]]]:
         """A list read asking for child-table fields: one row per child row, as the real site joins them.
 
         A field is `field`, `table.field` or either with ` as alias`, and a row
@@ -234,7 +242,8 @@ class _Site:
         order, so a child `name` with no alias overwrites the parent's, as it
         does on the real site. A parent with no child rows is one row with the
         child fields null (a left join), unless `drop_childless_parents` says
-        the site's join drops it.
+        the site's join drops it. Each row comes with its sort key under
+        `order_by`: `name` is the parent's, `table.field` the child's.
         """
         table = next(_field_expression(f).split(".")[0] for f in fields if "." in _field_expression(f))
         children: list[dict[str, Any]] = [
@@ -254,7 +263,14 @@ class _Site:
                     row[alias] = child.get(expression.split(".", 1)[1])
                 else:
                     row[alias] = name if expression == "name" else doc.get(expression)
-            rows.append(row)
+            terms = [term.split()[0] for term in order_by.split(",") if term.strip()]
+            key = [
+                name
+                if term == "name"
+                else (child.get(term.split(".", 1)[1]) is not None, child.get(term.split(".", 1)[1]) or 0)
+                for term in terms
+            ]
+            rows.append((key, row))
         return rows
 
     def _update(self, request: httpx2.Request, doctype: str, name: str) -> httpx2.Response:

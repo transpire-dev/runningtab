@@ -198,7 +198,9 @@ def _entry_lines(ledger: Ledger, field: str | None) -> dict[str, tuple[tuple[str
     if field is not None:
         fields.append(f"accounts.{field} as vendor")
     found: dict[str, list[tuple[int, tuple[str, str, str]]]] = {}
-    for row in ledger.iter_all(JOURNAL_ENTRY, fields=fields, filters=[["docstatus", "=", 1]], order_by=PAGE_ORDER):
+    for row in ledger.iter_all(
+        JOURNAL_ENTRY, fields=fields, filters=[["docstatus", "=", 1]], order_by=f"{PAGE_ORDER}, accounts.idx asc"
+    ):
         if not row.get("line"):
             continue
         line = (str(row["line"]), str(row.get("account") or ""), str(row.get("vendor") or ""))
@@ -224,7 +226,7 @@ def _reached_by_bank_lines(ledger: Ledger) -> tuple[dict[str, list[str]], dict[s
         BANK_TRANSACTION,
         fields=["name", "payment_entries.payment_document", "payment_entries.payment_entry"],
         filters=[["status", "=", RECONCILED]],
-        order_by=PAGE_ORDER,
+        order_by=f"{PAGE_ORDER}, payment_entries.idx asc",
     ):
         payments.setdefault(str(payment["name"]), []).append(payment)
     for row in ledger.iter_all(
