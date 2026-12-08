@@ -42,6 +42,7 @@ from runningtab.mercury.models import Transaction
 from runningtab.mercury.posting import (
     BANK_TRANSACTION,
     JOURNAL_ENTRY,
+    PAGE_ORDER,
     TRANSACTION_ID_FIELD,
     LedgerRows,
     PostingContext,
@@ -622,8 +623,9 @@ class PayeeHistory:
     pending-resolution account is left out: disputing one charge does not say
     where the payee's next one belongs.
 
-    Read lazily, once per payee per run, and only for payees with an uncoded
-    row: each answer costs a read of every voucher submitted for that payee.
+    Read lazily and only for payees with an uncoded row. The first question
+    costs one paged read of every submitted voucher's lines; every later
+    question, for any payee, is answered from it without another request.
     """
 
     def __init__(
@@ -636,6 +638,7 @@ class PayeeHistory:
         self._chart = chart
         self._numbers = {name: number for number, name in ctx.account_names.items()}
         self._answers: dict[str, tuple[str, str] | None] = {}
+        self._submitted: dict[str, tuple[str, set[str]]] | None = None
 
     def account_for(self, payee: str | None) -> tuple[str, str] | None:
         """`(chart number, the latest voucher booked to it)` for this payee, or None when history cannot say."""
@@ -654,16 +657,13 @@ class PayeeHistory:
             if existing is None or int(existing.get("docstatus") or 0) != 1:
                 continue
             name = str(existing["name"])
-            try:
-                voucher = self._ledger.get(JOURNAL_ENTRY, name)
-            except DoesNotExistError:
-                # Deleted since `Lookups` read it.
+            submitted = self._submitted_vouchers().get(name)
+            if submitted is None:
+                # Deleted or cancelled since `Lookups` read it: no longer a decision to copy.
                 continue
-            if int(voucher.get("docstatus") or 0) != 1:
-                # Cancelled since `Lookups` read it: no longer a decision to copy.
-                continue
+            posting_date, accounts = submitted
             bank = self._ctx.link(funding_account(transaction, self._ctx))
-            others = {_text(row.get("account")) for row in voucher.get("accounts") or ()} - {bank}
+            others = accounts - {bank}
             numbers = {self._numbers.get(account) for account in others}
             if len(numbers) != 1 or None in numbers:
                 # A split voucher, or an account outside the chart: no single answer.
@@ -673,13 +673,37 @@ class PayeeHistory:
                 # ordinary spend belongs: neither a precedent nor a
                 # contradiction of one.
                 continue
-            booked.append((_text(voucher.get("posting_date")), name, numbers.pop() or ""))
+            booked.append((posting_date, name, numbers.pop() or ""))
         if not booked or len({number for _, _, number in booked}) != 1:
             return None
         _, latest, number = max(booked)
         if number not in self._chart.postable:
             return None
         return number, latest
+
+    def _submitted_vouchers(self) -> dict[str, tuple[str, set[str]]]:
+        """Voucher name -> (posting date, the accounts on its lines), for every submitted voucher.
+
+        Read once, on first use, as one paged list of the vouchers with their
+        `accounts` child rows, one result row per line. The voucher's `name`
+        and its lines' are both `name`, so they are aliased apart. A voucher
+        that comes back with no line (a row of nulls) is present with no
+        accounts; whether the site returns such a voucher at all is not known,
+        so no answer rests on it -- a submitted voucher always has lines.
+        """
+        if self._submitted is None:
+            submitted: dict[str, tuple[str, set[str]]] = {}
+            for row in self._ledger.iter_all(
+                JOURNAL_ENTRY,
+                fields=["name as entry", "posting_date", "accounts.name as line", "accounts.account"],
+                filters=[["docstatus", "=", 1]],
+                order_by=f"{PAGE_ORDER}, accounts.idx asc",
+            ):
+                _, accounts = submitted.setdefault(str(row["entry"]), (_text(row.get("posting_date")), set()))
+                if row.get("line"):
+                    accounts.add(_text(row.get("account")))
+            self._submitted = submitted
+        return self._submitted
 
 
 def _draft_from_history(

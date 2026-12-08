@@ -251,8 +251,10 @@ class _Site:
         `order_by`: `name` is the parent's, `table.field` the child's.
         """
         table = next(_field_expression(f).split(".")[0] for f in fields if "." in _field_expression(f))
+        # A child row of a real site always has a name; one a test left out gets one.
         children: list[dict[str, Any]] = [
-            {"idx": index, **child} for index, child in enumerate(doc.get(table) or (), start=1)
+            {"idx": index, "name": f"{name}-{index}", **child}
+            for index, child in enumerate(doc.get(table) or (), start=1)
         ]
         if not children:
             if self.drop_childless_parents:
