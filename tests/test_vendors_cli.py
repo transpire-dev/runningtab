@@ -288,7 +288,7 @@ def _three_vendors(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> N
     _books_with_vendors(tmp_path, monkeypatch)
     books = pathlib.Path(os.environ["RUNNINGTAB_BOOKS"])
     (books / "vendors.toml").write_text(
-        VENDORS_TOML + '\n[vendors.Gadgetry]\ncard = ["cp_gadgetry"]\n', encoding="utf-8"
+        VENDORS_TOML + '\n[vendors.Gadgetry]\ncounterparty = ["cp_gadgetry"]\n', encoding="utf-8"
     )
 
 

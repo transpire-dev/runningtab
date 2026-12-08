@@ -249,7 +249,7 @@ def test_a_malformed_vendors_file_refuses_before_any_request(
     _books_with(
         tmp_path,
         monkeypatch,
-        '[vendors.Microsoft]\ncard = ["cp_workspace"]\n\n[vendors.JetBrains]\ncard = ["cp_workspace"]\n',
+        '[vendors.Microsoft]\ncounterparty = ["cp_workspace"]\n\n[vendors.JetBrains]\ncounterparty = ["cp_workspace"]\n',
     )
     site, bank = _Site(), _Bank()
     _use_fakes(site, bank, monkeypatch)
@@ -265,7 +265,7 @@ def test_a_malformed_vendors_file_refuses_before_any_request(
 
 
 def test_vendors_unlisted_reads_only_mercury(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _books_with(tmp_path, monkeypatch, '[vendors.Microsoft]\ncard = ["cp_workspace"]\n')
+    _books_with(tmp_path, monkeypatch, '[vendors.Microsoft]\ncounterparty = ["cp_workspace"]\n')
     site, bank = _Site(), _Bank()
     _use_fakes(site, bank, monkeypatch)
     result = runner.invoke(app, ["vendors", "unlisted", "--target", "test"])

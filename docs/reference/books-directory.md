@@ -112,10 +112,10 @@ This optional file names the vendor of each payment so the ledger can carry it. 
 
 ```toml
 [vendors.Microsoft]
-card = ["cp_workspace"] # Microsoft 365
+counterparty = ["cp_workspace"] # Microsoft 365
 
 [vendors.JetBrains]
-card = ["cp_jetbrains"]
+counterparty = ["cp_jetbrains"]
 reimbursement = ["JetBrains s.r.o."]
 
 [people]
@@ -124,7 +124,7 @@ reimbursement = ["JetBrains s.r.o."]
 
 | Key | Meaning |
 | --- | --- |
-| `vendors.<name>.card` | Mercury counterparty ids of this vendor: card merchants, and wire or ACH recipients once listed. |
+| `vendors.<name>.counterparty` | Mercury counterparty ids of this vendor: card merchants, and wire or ACH recipients once listed. |
 | `vendors.<name>.reimbursement` | Merchant names as they appear in a reimbursement memo (`Reimbursement for expense at <name>`). Case and runs of spaces are ignored. |
 | `people.<id>` | A member repaid by reimbursement, keyed by Mercury counterparty id: the ERPNext `party_type` and `party` of the person, created by hand. |
 
@@ -132,7 +132,7 @@ A payment carries a vendor when its counterparty id is listed, whatever its kind
 
 Only card rows and reimbursements paid out are reported while their name is unlisted. An unlisted wire or ACH payment stays blank and is not reported, because it may be capital, a transfer or payroll; list its counterparty id when it is a vendor.
 
-Ids win: a vendor's name is a label, and a counterparty id resolves the same whatever Mercury calls the merchant today. Each card id, reimbursement name and person id may appear once in the whole file. Listing one twice, under two vendors or as both a card id and a person, is refused when the file loads, as is any unknown key.
+Ids win: a vendor's name is a label, and a counterparty id resolves the same whatever Mercury calls the merchant today. Each counterparty id, reimbursement name and person id may appear once in the whole file. Listing one twice, under two vendors or as both a vendor's counterparty id and a person, is refused when the file loads, as is any unknown key.
 
 ## Chart document
 

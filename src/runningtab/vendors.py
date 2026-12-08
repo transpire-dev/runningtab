@@ -3,7 +3,7 @@
 A books directory may carry a `vendors.toml`. It is a vocabulary the ledger
 posting reads, so it is read as strictly as `books.toml`: an unknown or missing
 key is refused by its dotted name, and so is anything listed twice, because a
-card id that resolved to two vendors would pick one of them silently.
+counterparty id that resolved to two vendors would pick one of them silently.
 
 Ids win. A vendor's name is a label; what resolves a row is its Mercury
 counterparty id, and what resolves a reimbursement is the merchant its memo
@@ -74,7 +74,7 @@ class Vendors:
     names: tuple[str, ...]
     people: Mapping[str, Party]
     # Counterparty id -> vendor, and normalised memo merchant -> vendor.
-    cards: Mapping[str, str]
+    counterparties: Mapping[str, str]
     memos: Mapping[str, str]
 
     def vendor_for(self, transaction: Transaction, *, own_account_ids: Iterable[str]) -> str | None:
@@ -93,7 +93,7 @@ class Vendors:
             return self.vendor_for_memo(merchant) if merchant and transaction.amount < 0 else None
         if transaction.counterparty_id is None:
             return None
-        return self.cards.get(transaction.counterparty_id)
+        return self.counterparties.get(transaction.counterparty_id)
 
     def person_for(self, transaction: Transaction) -> Party | None:
         """The person a reimbursement repaid, or None for any other row or an unlisted person."""
@@ -105,12 +105,14 @@ class Vendors:
         """The vendor a reimbursement memo's merchant name belongs to."""
         return self.memos.get(_normalise(name))
 
-    def card_ids_of(self, vendor: str) -> tuple[str, ...]:
-        """The card counterparty ids listed under a vendor."""
-        return tuple(card for card, owner in self.cards.items() if owner == vendor)
+    def counterparty_ids_of(self, vendor: str) -> tuple[str, ...]:
+        """The counterparty ids listed under a vendor."""
+        return tuple(cid for cid, owner in self.counterparties.items() if owner == vendor)
 
 
-_VENDOR_KEYS = ("card", "reimbursement")
+_VENDOR_KEYS = ("counterparty", "reimbursement")
+# The key `counterparty` replaced; refused by name so a file written for it says what to change.
+_RENAMED_KEYS = {"card": "counterparty"}
 _PERSON_KEYS = ("party_type", "party")
 
 
@@ -152,15 +154,25 @@ def _twice(where: str, what: str, value: str, first: str, second: str) -> str:
     return f"{where}: {what} {value!r} is listed under both {first} and {second}"
 
 
+def _unknown_keys(entry: dict[str, Any], where: str) -> list[str]:
+    """A problem line per key a vendor table may not carry; a renamed key names its new name."""
+    return [
+        f"{where}.{key}: renamed; list these ids under `{_RENAMED_KEYS[key]}`"
+        if key in _RENAMED_KEYS
+        else f"{where}.{key}: unknown key"
+        for key in sorted(entry.keys() - set(_VENDOR_KEYS))
+    ]
+
+
 def _parse_vendors_table(vendors: Any, problems: list[str]) -> tuple[tuple[str, ...], dict[str, str], dict[str, str]]:
-    """Vendor names in file order, card id -> vendor, and normalised reimbursement name -> vendor."""
+    """Vendor names in file order, counterparty id -> vendor, and normalised reimbursement name -> vendor."""
     names: list[str] = []
     seen_names: dict[str, str] = {}
-    cards: dict[str, str] = {}
+    counterparties: dict[str, str] = {}
     memos: dict[str, str] = {}
     if not isinstance(vendors, dict):
         problems.append("vendors: must be a table")
-        return (), cards, memos
+        return (), counterparties, memos
     for name, entry in vendors.items():
         where = f"vendors.{name}"
         if not name.strip():
@@ -174,19 +186,19 @@ def _parse_vendors_table(vendors: Any, problems: list[str]) -> tuple[tuple[str, 
         if not isinstance(entry, dict):
             problems.append(f"{where}: must be a table")
             continue
-        problems.extend(f"{where}.{key}: unknown key" for key in sorted(entry.keys() - set(_VENDOR_KEYS)))
-        for card in _strings(entry.get("card", []), f"{where}.card", problems):
-            if card in cards:
-                problems.append(_twice(where, "card id", card, cards[card], name))
+        problems.extend(_unknown_keys(entry, where))
+        for cid in _strings(entry.get("counterparty", []), f"{where}.counterparty", problems):
+            if cid in counterparties:
+                problems.append(_twice(where, "counterparty id", cid, counterparties[cid], name))
             else:
-                cards[card] = name
+                counterparties[cid] = name
         for memo in _strings(entry.get("reimbursement", []), f"{where}.reimbursement", problems):
             key = _normalise(memo)
             if key in memos:
                 problems.append(_twice(where, "reimbursement name", memo, memos[key], name))
             else:
                 memos[key] = name
-    return tuple(names), cards, memos
+    return tuple(names), counterparties, memos
 
 
 def parse_vendors(text: str, *, source: str) -> Vendors:
@@ -198,12 +210,12 @@ def parse_vendors(text: str, *, source: str) -> Vendors:
     problems: list[str] = []
     problems.extend(f"{key}: unknown key" for key in sorted(data.keys() - {"vendors", "people"}))
     people = _parse_people(data.get("people", {}), problems)
-    names, cards, memos = _parse_vendors_table(data.get("vendors", {}), problems)
-    for card in sorted(cards.keys() & people.keys()):
-        problems.append(f"people.{card}: {card!r} is both a vendor's card id and a person")
+    names, counterparties, memos = _parse_vendors_table(data.get("vendors", {}), problems)
+    for cid in sorted(counterparties.keys() & people.keys()):
+        problems.append(f"people.{cid}: {cid!r} is both a vendor's counterparty id and a person")
     if problems:
         raise VendorsError("\n".join(f"{source}: {problem}" for problem in problems))
-    return Vendors(names=names, people=people, cards=cards, memos=memos)
+    return Vendors(names=names, people=people, counterparties=counterparties, memos=memos)
 
 
 def load_vendors(path: pathlib.Path) -> Vendors | None:
