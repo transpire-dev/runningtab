@@ -91,63 +91,71 @@ def test_a_row_with_no_voucher_is_refused_by_name(field):
 
 
 class _FiscalYearReader:
-    """`iter_all`'s listing has no child tables; `get` answers each year's full document, `companies` included."""
+    """A site's Fiscal Years as API v2 lists them: the years, and with `companies.company` asked for, a row per child row.
 
-    def __init__(self, listing: list[dict[str, Any]], docs: dict[str, dict[str, Any]]) -> None:
+    A year with no `companies` rows comes back from a joined read as one row
+    with a null company, or not at all when `drop_childless` says the site's
+    join drops it; which one a real site does is not known.
+    """
+
+    def __init__(
+        self, listing: list[dict[str, Any]], companies: dict[str, tuple[str, ...]], *, drop_childless: bool = False
+    ) -> None:
         self.listing = listing
-        self.docs = docs
+        self.companies = companies
+        self.drop_childless = drop_childless
         self.get_calls: list[tuple[str, str]] = []
+        self.list_calls: list[dict[str, Any]] = []
 
     def iter_all(self, doctype: str, **kwargs: Any) -> Any:
         assert doctype == "Fiscal Year"
-        return iter(self.listing)
+        self.list_calls.append(kwargs)
+        if "companies.company" not in kwargs["fields"]:
+            return iter(self.listing)
+        assert "name as year" in kwargs["fields"], "the child's name would replace the year's"
+        rows: list[dict[str, Any]] = []
+        for year in self.listing:
+            named = self.companies.get(year["name"], ())
+            if not named and not self.drop_childless:
+                rows.append({"year": year["name"], "company": None})
+            rows.extend({"year": year["name"], "company": company} for company in named)
+        return iter(rows)
 
     def get(self, doctype: str, name: str) -> Any:
         self.get_calls.append((doctype, name))
-        return self.docs[name]
+        raise AssertionError("read_fiscal_years reads the years' companies in one listing")
 
 
 def _fy_row(name: str, start: str, end: str) -> dict[str, Any]:
     return {"name": name, "year_start_date": start, "year_end_date": end}
 
 
-def _fy_doc(name: str, start: str, end: str, companies: tuple[str, ...] = ()) -> dict[str, Any]:
-    # Frappe's own child-row shape: the parent's own fields, plus the row's
-    # doctype metadata (parent/parentfield/parenttype/idx), the same as a
-    # real `Fiscal Year Company` row.
-    return {
-        **_fy_row(name, start, end),
-        "companies": [
-            {
-                "company": c,
-                "parent": name,
-                "parentfield": "companies",
-                "parenttype": "Fiscal Year",
-                "doctype": "Fiscal Year Company",
-                "idx": i + 1,
-            }
-            for i, c in enumerate(companies)
-        ],
-    }
-
-
-def test_a_year_restricted_to_another_company_is_excluded_an_unrestricted_one_is_kept():
+@pytest.mark.parametrize("drop_childless", [False, True])
+def test_a_year_restricted_to_another_company_is_excluded_an_unrestricted_one_is_kept(drop_childless):
     listing = [_fy_row("2026", "2026-01-01", "2026-12-31"), _fy_row("2025", "2025-01-01", "2025-12-31")]
-    docs = {
-        "2026": _fy_doc("2026", "2026-01-01", "2026-12-31", companies=("Other Co",)),
-        # An empty (or absent) companies table means the year applies to
-        # every company -- not "no company at all".
-        "2025": _fy_doc("2025", "2025-01-01", "2025-12-31"),
-    }
-    client = _FiscalYearReader(listing, docs)
+    # An empty companies table means the year applies to every company -- not
+    # "no company at all" -- whether the join returns it as a null row or drops it.
+    client = _FiscalYearReader(listing, {"2026": ("Other Co",)}, drop_childless=drop_childless)
     years = read_fiscal_years(client, "Transpire")
     assert [y.name for y in years] == ["2025"]
-    assert client.get_calls == [("Fiscal Year", "2026"), ("Fiscal Year", "2025")]
 
 
 def test_a_year_naming_this_company_among_several_is_kept():
     listing = [_fy_row("2026", "2026-01-01", "2026-12-31")]
-    docs = {"2026": _fy_doc("2026", "2026-01-01", "2026-12-31", companies=("Other Co", "Transpire"))}
-    client = _FiscalYearReader(listing, docs)
+    client = _FiscalYearReader(listing, {"2026": ("Other Co", "Transpire")})
     years = read_fiscal_years(client, "Transpire")
     assert [y.name for y in years] == ["2026"]
+
+
+@pytest.mark.parametrize("drop_childless", [False, True])
+def test_the_years_companies_are_read_in_one_listing_with_no_get_per_year(drop_childless):
+    listing = [_fy_row(str(year), f"{year}-01-01", f"{year}-12-31") for year in range(2020, 2027)]
+    client = _FiscalYearReader(listing, {"2021": ("Other Co",), "2022": ("Transpire",)}, drop_childless=drop_childless)
+    years = read_fiscal_years(client, "Transpire")
+    assert [y.name for y in years] == ["2020", "2022", "2023", "2024", "2025", "2026"]
+    assert client.get_calls == []
+    # The years themselves, and one joined read of their companies.
+    assert [call["fields"] for call in client.list_calls] == [
+        ["name", "year_start_date", "year_end_date"],
+        ["name as year", "companies.company"],
+    ]

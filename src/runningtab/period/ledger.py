@@ -168,17 +168,30 @@ def read_fiscal_years(client: _Reader, company: str) -> list[FiscalYear]:
     field `company`) restricts which companies a year applies to -- an
     empty table means every company, so a year with rows naming other
     companies but not this one is excluded, and a year with no rows at all
-    is kept. `iter_all`'s listing does not expand child tables, so each
-    year is read individually with `client.get`; there are few Fiscal
-    Years, so this stays cheap.
+    is kept.
+
+    The years come from a plain listing. Their `companies` rows come from one
+    more, asking for the child table's field: API v2 answers a list with one
+    row per child row, so the child's `name` would replace the year's and the
+    year's is aliased apart. Whether a year with no rows comes back as a row
+    of nulls or not at all is not known, and the rule gives the same answer
+    either way, because such a year names no company.
     """
     rows = client.iter_all(
         "Fiscal Year", fields=["name", "year_start_date", "year_end_date"], filters=[["disabled", "=", 0]]
     )
+    named: dict[str, set[str]] = {}
+    for link in client.iter_all(
+        "Fiscal Year",
+        fields=["name as year", "companies.company"],
+        filters=[["disabled", "=", 0]],
+        order_by="name asc, companies.idx asc",
+    ):
+        if link.get("company"):
+            named.setdefault(str(link["year"]), set()).add(str(link["company"]))
     years = []
     for row in rows:
-        doc = client.get("Fiscal Year", str(row["name"]))
-        companies = [str(c["company"]) for c in (doc.get("companies") or [])]
+        companies = named.get(str(row["name"]))
         if companies and company not in companies:
             continue
         years.append(parse_fiscal_year(row))
