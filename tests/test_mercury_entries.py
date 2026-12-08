@@ -326,7 +326,9 @@ def test_transfers_and_member_capital_are_blank_on_purpose(posting_ctx, ledger, 
 
 
 def test_unlisted_and_untraced_entries_need_a_person(posting_ctx, ledger, site) -> None:
-    only_microsoft = parse_vendors('[vendors.Microsoft]\ncounterparty = ["cp_workspace"]\n', source="vendors.toml")
+    only_microsoft = parse_vendors(
+        '[[vendor]]\nname = "Microsoft"\ncounterparty = ["cp_workspace"]\n', source="vendors.toml"
+    )
     submit(site, "JE-1", rows()["txn_card_ai"], "5204", posting_ctx)
     submit(site, "JE-2", rows()["txn_card_saas"], "5204", posting_ctx, linked=False)
     verdicts = {v.journal_entry: v for v in classify(ledger, vendor_site(vendors=only_microsoft))}
@@ -404,7 +406,9 @@ def test_a_listed_wire_traced_with_a_transfer_needs_a_person(posting_ctx, ledger
 
 
 def test_an_own_account_transfer_never_resolves_even_when_its_id_is_listed(posting_ctx, ledger, site) -> None:
-    listing_own = parse_vendors('[vendors.Microsoft]\ncounterparty = ["acct_chk_2"]\n', source="vendors.toml")
+    listing_own = parse_vendors(
+        '[[vendor]]\nname = "Microsoft"\ncounterparty = ["acct_chk_2"]\n', source="vendors.toml"
+    )
     submit(site, "JE-1", rows()["txn_transfer_out"], "1112", posting_ctx)
     verdict = only(classify(ledger, vendor_site(vendors=listing_own), transactions=[rows()["txn_transfer_out"]]))
     assert (verdict.group, verdict.supplier) == (EntryGroup.ON_PURPOSE, None)

@@ -111,28 +111,41 @@ Every postable account must appear exactly once across `[accounts]` and `[builti
 This optional file names the vendor of each payment so the ledger can carry it. A books directory without it behaves as it did before.
 
 ```toml
-[vendors.Microsoft]
-counterparty = ["cp_workspace"] # Microsoft 365
+# One [[vendor]] table per vendor. The name is any text, dots and spaces included.
+[[vendor]]
+name = "Example Editor"
+# Mercury counterparty ids that resolve to this vendor.
+counterparty = [
+  "cp_editor",  # a note for you; runningtab ignores it
+]
 
-[vendors.JetBrains]
-counterparty = ["cp_jetbrains"]
-reimbursement = ["JetBrains s.r.o."]
+[[vendor]]
+name = "Example.net"
+# Merchant names as a reimbursement memo spells them; no counterparty id is needed.
+reimbursement = ["Example Net LLC"]
 
-[people]
-"cp_member_1" = { party_type = "Shareholder", party = "SH-0001" }
+# One [[person]] table per member repaid by reimbursement.
+[[person]]
+counterparty = "cp_member_1"  # the member's Mercury counterparty id
+party_type = "Shareholder"    # the ERPNext party type of the person
+party = "SH-0001"             # the person's ERPNext record, created by hand
 ```
 
 | Key | Meaning |
 | --- | --- |
-| `vendors.<name>.counterparty` | Mercury counterparty ids of this vendor: card merchants, and wire or ACH recipients once listed. |
-| `vendors.<name>.reimbursement` | Merchant names as they appear in a reimbursement memo (`Reimbursement for expense at <name>`). Case and runs of spaces are ignored. |
-| `people.<id>` | A member repaid by reimbursement, keyed by Mercury counterparty id: the ERPNext `party_type` and `party` of the person, created by hand. |
+| `[[vendor]]` `name` | Required. The vendor's name, any non-empty text. Two vendors whose names differ only in case or runs of spaces are refused. |
+| `[[vendor]]` `counterparty` | Optional list of Mercury counterparty ids of this vendor: card merchants, and wire or ACH recipients once listed. |
+| `[[vendor]]` `reimbursement` | Optional list of merchant names as they appear in a reimbursement memo (`Reimbursement for expense at <name>`). Case and runs of spaces are ignored. |
+| `[[person]]` `counterparty` | Required. The Mercury counterparty id of a member repaid by reimbursement. |
+| `[[person]]` `party_type`, `party` | Required. The ERPNext party type and party of the person, created by hand. |
+
+A counterparty id is not guessed: `runningtab vendors unlisted` and the `unlisted` block of a sync print each unlisted card name as `id <counterparty id>`, ready to paste.
 
 A payment carries a vendor when its counterparty id is listed, whatever its kind or sign: a card charge, a refund, a wire or an ACH payment. A reimbursement paid out carries the vendor its memo's merchant is listed under; a reimbursement paid back carries none. A movement between the books' own Mercury accounts never carries a vendor, even if its id is listed.
 
 Only card rows and reimbursements paid out are reported while their name is unlisted. An unlisted wire or ACH payment stays blank and is not reported, because it may be capital, a transfer or payroll; list its counterparty id when it is a vendor.
 
-Ids win: a vendor's name is a label, and a counterparty id resolves the same whatever Mercury calls the merchant today. Each counterparty id, reimbursement name and person id may appear once in the whole file. Listing one twice, under two vendors or as both a vendor's counterparty id and a person, is refused when the file loads, as is any unknown key.
+Ids win: a vendor's name is a label, and a counterparty id resolves the same whatever Mercury calls the merchant today. Each vendor name, counterparty id, reimbursement name and person id may appear once in the whole file. Listing one twice, under two vendors or as both a vendor's counterparty id and a person, is refused when the file loads, as is any unknown key.
 
 ## Chart document
 

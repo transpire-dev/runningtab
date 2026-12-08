@@ -296,15 +296,19 @@ def posting_ctx(mercury_mapping: Mapping) -> PostingContext:
 
 
 VENDORS_TOML = """\
-[vendors.Microsoft]
+[[vendor]]
+name = "Microsoft"
 counterparty = ["cp_workspace"] # Microsoft 365
 
-[vendors.JetBrains]
+[[vendor]]
+name = "JetBrains"
 counterparty = ["cp_jetbrains"]
 reimbursement = ["JetBrains s.r.o."]
 
-[people]
-"cp_member_1" = { party_type = "Shareholder", party = "SH-0001" }
+[[person]]
+counterparty = "cp_member_1"
+party_type = "Shareholder"
+party = "SH-0001"
 """
 
 

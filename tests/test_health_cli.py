@@ -619,7 +619,8 @@ def test_the_cursor_age_comes_from_the_ingest_state(wired, tmp_path) -> None:
 
 
 VENDORS_TOML = """\
-[vendors.Microsoft]
+[[vendor]]
+name = "Microsoft"
 counterparty = ["cp_workspace"]
 """
 
@@ -644,7 +645,7 @@ def test_health_without_a_vendors_file_prints_seven_sections(wired) -> None:
 
 
 def test_a_malformed_vendors_file_is_an_error_section(wired, tmp_path) -> None:
-    books = books_with_vendors(tmp_path, "[vendors.Microsoft\n")
+    books = books_with_vendors(tmp_path, "[[vendor]\n")
     wired()
 
     result = runner.invoke(app, ["--books", str(books), "health", "--target", "test"])
@@ -672,7 +673,8 @@ def test_a_site_without_the_vendor_dimension_is_an_error_section_after_uncoded_s
 CARD_CHARGE = "8d647588-99aa-412c-8dee-ff0011223344"
 CARD_VENDOR = "Example Tools"
 LISTED = f"""\
-[vendors."{CARD_VENDOR}"]
+[[vendor]]
+name = "{CARD_VENDOR}"
 counterparty = ["ff660077-1188-4299-83aa-445566778899"]
 """
 

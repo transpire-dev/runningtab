@@ -80,20 +80,55 @@ def test_a_file_on_disk_is_read(tmp_path):
 @pytest.mark.parametrize(
     "text, words",
     [
-        ('[vendors.A]\ncounterparty=["x"]\n[vendors.B]\ncounterparty=["x"]', "'x' is listed under both A and B"),
-        ('[vendors.A]\nreimbursement=["Acme"]\n[vendors.B]\nreimbursement=["ACME "]', "under both A and B"),
-        ('[vendors.A]\ncounterparty=["x","x"]', "twice"),
         (
-            '[vendors.A]\ncounterparty=["x"]\n[people]\nx={party_type="Shareholder",party="S"}',
-            "both a vendor's counterparty id and a person",
+            '[[vendor]]\nname="A"\ncounterparty=["x"]\n[[vendor]]\nname="B"\ncounterparty=["x"]',
+            "vendor 'B': counterparty id 'x' is listed under both A and B",
         ),
-        ('[vendors.A]\ncards=["x"]', "vendors.A.cards: unknown key"),
+        (
+            '[[vendor]]\nname="A"\nreimbursement=["Acme"]\n[[vendor]]\nname="B"\nreimbursement=["ACME "]',
+            "vendor 'B': reimbursement name 'ACME ' is listed under both A and B",
+        ),
+        ('[[vendor]]\nname="A"\ncounterparty=["x","x"]', "vendor 'A': counterparty id 'x' is listed twice"),
+        (
+            '[[vendor]]\nname="A"\ncounterparty=["x"]\n[[person]]\ncounterparty="x"\nparty_type="Shareholder"\nparty="S"',
+            "person 'x': 'x' is both a vendor's counterparty id and a person",
+        ),
+        (
+            '[[person]]\ncounterparty="x"\nparty_type="Shareholder"\nparty="S"\n'
+            '[[person]]\ncounterparty="x"\nparty_type="Shareholder"\nparty="T"',
+            "person 'x': counterparty id 'x' is listed twice",
+        ),
+        ('[[vendor]]\nname="A"\ncards=["x"]', "vendor 'A': cards: unknown key"),
         # The key's old name: refused, naming the new one.
-        ('[vendors.A]\ncard=["x"]', "vendors.A.card: renamed; list these ids under `counterparty`"),
-        ('[people]\nx={party_type="Shareholder"}', "people.x.party: missing"),
-        ("[vendors.A]\n[vendors.a]", "A and a are one vendor"),
-        ('[vendors.""]', "vendors.: a vendor name must not be empty"),
-        ('[vendors." "]', "a vendor name must not be empty"),
+        ('[[vendor]]\nname="A"\ncard=["x"]', "vendor 'A': card: renamed; list these ids under `counterparty`"),
+        ('[[vendor]]\nname="A"\ncounterparty="x"', "vendor 'A': counterparty: must be a list of strings"),
+        ('[[vendor]]\nname="A"\nreimbursement=[1]', "vendor 'A': reimbursement: must be a list of strings"),
+        ('[[person]]\ncounterparty="x"\nparty_type="Shareholder"', "person 'x': party: missing"),
+        ('[[person]]\nparty_type="Shareholder"\nparty="S"', "person 1: counterparty: missing"),
+        (
+            '[[person]]\ncounterparty=" "\nparty_type="S"\nparty="S"',
+            "person 1: counterparty: must be a string, not empty",
+        ),
+        (
+            '[[person]]\ncounterparty="x"\nparty_type="S"\nparty="S"\nnote="y"',
+            "person 'x': note: unknown key",
+        ),
+        ("mystery = 1", "mystery: unknown key"),
+        ('[[vendor]]\nname="A"\n[[vendor]]\nname="a "', "vendor 2: name 'a ' is the same vendor as vendor 1, 'A'"),
+        ('[[vendor]]\nname=""', "vendor 1: name: must be a string, not empty"),
+        ('[[vendor]]\nname=" "', "vendor 1: name: must be a string, not empty"),
+        ("[[vendor]]\nname=3", "vendor 1: name: must be a string, not empty"),
+        ('[[vendor]]\ncounterparty=["x"]', "vendor 1: name: missing"),
+        # A vendor without a name is identified by position, counting from 1.
+        ('[[vendor]]\nname="A"\n[[vendor]]\ncards=["x"]', "vendor 2: cards: unknown key"),
+        ('[vendor]\nname="A"', "vendor: must be an array of `[[vendor]]` tables"),
+        ('person = "x"', "person: must be an array of `[[person]]` tables"),
+        # The old shapes: refused, saying what to write.
+        ('[vendors.A]\ncounterparty=["x"]', "vendors: vendors are written as `[[vendor]]` tables with a `name`"),
+        (
+            '[people]\nx={party_type="Shareholder",party="S"}',
+            "people: people are written as `[[person]]` tables with a `counterparty`",
+        ),
     ],
 )
 def test_a_file_that_lists_something_twice_or_wrongly_is_refused(text, words):
@@ -102,13 +137,42 @@ def test_a_file_that_lists_something_twice_or_wrongly_is_refused(text, words):
 
 
 def test_a_refusal_names_the_file():
-    with pytest.raises(VendorsError, match=r"^vendors\.toml: vendors\.A\.cards"):
-        parse_vendors('[vendors.A]\ncards=["x"]', source="vendors.toml")
+    with pytest.raises(VendorsError, match=r"^vendors\.toml: vendor 'A': cards"):
+        parse_vendors('[[vendor]]\nname="A"\ncards=["x"]', source="vendors.toml")
+
+
+def test_a_vendor_name_may_hold_any_characters_and_carries_no_toml_quoting():
+    text = (
+        '[[vendor]]\nname = "Example.net"\nreimbursement = ["Example Net LLC"]\n'
+        '[[vendor]]\nname = "Two Words"\ncounterparty = ["cp_two"]\n'
+        '[[vendor]]\nname = "  Padded \\"Quoted\\" / Name  "\ncounterparty = ["cp_odd"]\n'
+    )
+    vendors = parse_vendors(text, source="vendors.toml")
+    assert vendors.names == ("Example.net", "Two Words", 'Padded "Quoted" / Name')
+    assert vendors.vendor_for_memo("example net llc") == "Example.net"
+    assert vendors.counterparty_ids_of("Two Words") == ("cp_two",)
+    assert vendors.counterparty_ids_of('Padded "Quoted" / Name') == ("cp_odd",)
+
+
+def test_a_vendor_with_only_a_name_is_a_vendor_with_no_ids():
+    vendors = parse_vendors('[[vendor]]\nname = "Bare"\n', source="vendors.toml")
+    assert vendors.names == ("Bare",)
+    assert vendors.counterparties == {} and vendors.memos == {}
+
+
+def test_every_problem_in_a_file_is_reported_together():
+    with pytest.raises(VendorsError) as caught:
+        parse_vendors('[[vendor]]\nname="A"\ncards=["x"]\n[[vendor]]\ncounterparty=["y"]', source="vendors.toml")
+    lines = str(caught.value).splitlines()
+    assert lines == [
+        "vendors.toml: vendor 'A': cards: unknown key",
+        "vendors.toml: vendor 2: name: missing",
+    ]
 
 
 def test_unlisted_names_each_gap_with_what_to_paste():
     saas, ai = rows()["txn_card_saas"], rows()["txn_card_ai"]
-    vendors = parse_vendors('[vendors.Microsoft]\ncounterparty=["cp_workspace"]', source="vendors.toml")
+    vendors = parse_vendors('[[vendor]]\nname="Microsoft"\ncounterparty=["cp_workspace"]', source="vendors.toml")
     zed = reimbursement("Reimbursement for expense at Zed", id="txn_zed")
     paid_back = reimbursement("Paid back", id="txn_paid_back")
     pending = dataclasses.replace(ai, id="txn_pending", status=Status.PENDING)
@@ -183,7 +247,7 @@ def test_a_reimbursement_paid_back_never_resolves_by_its_memo():
 
 
 def test_a_movement_between_own_accounts_never_resolves_even_when_listed():
-    listing_own = parse_vendors('[vendors.Microsoft]\ncounterparty = ["acct_chk_2"]', source="vendors.toml")
+    listing_own = parse_vendors('[[vendor]]\nname = "Microsoft"\ncounterparty = ["acct_chk_2"]', source="vendors.toml")
     transfer = rows()["txn_transfer_out"]
     assert transfer.counterparty_id == "acct_chk_2"
     assert listing_own.vendor_for(transfer, own_account_ids=OWN) is None
@@ -201,6 +265,6 @@ def test_only_card_rows_and_reimbursements_paid_out_are_expected_to_carry_a_vend
 
 def test_a_file_that_is_not_utf8_is_refused_naming_the_file(tmp_path):
     path = tmp_path / "vendors.toml"
-    path.write_bytes(b'[vendors.Caf\xe9]\ncounterparty = ["x"]\n')
+    path.write_bytes(b'[[vendor]]\nname = "Caf\xe9"\ncounterparty = ["x"]\n')
     with pytest.raises(VendorsError, match=re.escape(f"{path}: not valid UTF-8")):
         load_vendors(path)

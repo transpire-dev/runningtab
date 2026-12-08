@@ -119,7 +119,7 @@ class _Reader:
         return f"the {who} may not read {doctype}; run `runningtab access provision{flags}`"
 
     def refused_party_type(self, party_type: str) -> str:
-        """A refused `[people]` party type: provisioning fixes only the one type the policy grants."""
+        """A refused `[[person]]` party type: provisioning fixes only the one type the policy grants."""
         if party_type == _GRANTED_PARTY_TYPE:
             return self.refused(party_type)
         who = "reader" if self.profile is Profile.READER else "books bot"
@@ -182,7 +182,7 @@ def _list_names(ledger: Client, doctype: str) -> list[dict[str, Any]]:
 
 
 def _read_people(ledger: Client, vendors: Vendors, problems: list[str], reader: _Reader) -> frozenset[Party]:
-    """The `[people]` parties whose records exist on the site, with a problem line for each that does not."""
+    """The `[[person]]` parties whose records exist on the site, with a problem line for each that does not."""
     wanted = sorted(set(vendors.people.values()), key=lambda party: (party.party_type, party.party))
     present: set[Party] = set()
     for party_type in sorted({party.party_type for party in wanted}):
