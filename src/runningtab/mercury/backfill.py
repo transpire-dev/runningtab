@@ -81,7 +81,8 @@ def plan_bank_parties(
 ) -> list[PartyChange]:
     """Each posted bank line that has a party to get, in the order of `transactions`.
 
-    A transaction with two Bank Transactions is listed once as a duplicate. A transaction with no Bank Transaction, one that is not posted as a bank
+    A transaction with two Bank Transactions is listed once as a duplicate.
+    A transaction with no Bank Transaction, one that is not posted as a bank
     line, an internal transfer, or one whose party the site cannot name is not
     listed: there is nothing to say about it.
     """

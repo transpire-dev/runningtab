@@ -6,6 +6,7 @@ the real company/abbr resolution and the real suspense read against a site
 double, the same shape `test_cli.py` uses.
 """
 
+import dataclasses
 import datetime as dt
 import re
 import shutil
@@ -13,14 +14,17 @@ from typing import Any
 
 import httpx2
 import pytest
+from icedcoffee_sync.frappe.client import Client, SiteConfig
 from typer.testing import CliRunner
 
 from runningtab import cli
 from runningtab.cli import app
 from runningtab.mercury.client import BASE_URLS, MercuryClient, MercuryConfig, MercuryEnv
+from runningtab.mercury.posting import TRANSACTION_ID_FIELD
 from runningtab.period.fence import LOCK_FIELDS
 from tests.conftest import EXAMPLE_BOOKS, EXAMPLE_BOOKS_DIR, FakeRecord
 from tests.test_mercury import fixture, parse_accounts, parse_credit_accounts, parse_transactions
+from tests.test_mercury_posting import _Site
 
 runner = CliRunner()
 
@@ -74,6 +78,9 @@ class FakeMercury:
 _Rows = list[dict[str, Any]]
 _Names = list[str]
 
+_ENTRY_DOCTYPES = frozenset({"Custom Field", "Journal Entry", "Bank Transaction"})
+_ENTRIES_CONFIG = SiteConfig(url="https://test-ledger.example", api_key="k", api_secret="s")  # noqa: S106
+
 
 class FakeSite:
     """A Frappe site with one company, a suspense account holding `gl_rows`, and a close lock.
@@ -113,6 +120,10 @@ class FakeSite:
         # The vendor sections' reads: no Suppliers and no Supplier dimension, until a test installs them.
         self.suppliers: _Rows = []
         self.dimensions: _Rows = []
+        # The submitted entries, their bank lines, ledger rows and the
+        # dimension's Custom Fields, answered through the real client by the
+        # HTTP fake that models them, once a test sets it.
+        self.entries: _Site | None = None
 
     def __enter__(self):
         return self
@@ -123,7 +134,19 @@ class FakeSite:
     def close(self) -> None:
         return None
 
+    def _entries_client(self, doctype: str, filters: Any) -> Client | None:
+        """The client for a read of the entries' side, or None when `doctype` is one this fake answers itself."""
+        if self.entries is None:
+            return None
+        entry_read = doctype == "GL Entry" and any(f[0] == "voucher_type" for f in filters or ())
+        if doctype not in _ENTRY_DOCTYPES and not entry_read:
+            return None
+        return Client(_ENTRIES_CONFIG, transport=httpx2.MockTransport(self.entries.handler))
+
     def list(self, doctype: str, **kwargs: Any) -> Any:
+        if (client := self._entries_client(doctype, kwargs.get("filters"))) is not None:
+            with client:
+                return client.list(doctype, **kwargs)
         if doctype == "Company":
             wanted = next(value for field, _op, value in kwargs["filters"] if field == "name")
             return [{"name": wanted, "abbr": "VT"}] if wanted in self.companies else []
@@ -142,6 +165,9 @@ class FakeSite:
         raise AssertionError(f"unexpected get({doctype!r}, {name!r})")
 
     def iter_all(self, doctype: str, **kwargs: Any) -> Any:
+        if (client := self._entries_client(doctype, kwargs.get("filters"))) is not None:
+            with client:
+                return iter(list(client.iter_all(doctype, **kwargs)))
         if doctype == "Company":
             return iter([{"name": name} for name in self.companies])
         if doctype == "GL Entry":
@@ -640,3 +666,85 @@ def test_a_site_without_the_vendor_dimension_is_an_error_section_after_uncoded_s
     assert "runningtab vendors install-dimension" in result.output
     assert result.output.index("uncoded spend, aged") < result.output.index("spend without a vendor")
     assert result.output.index("spend without a vendor") < result.output.index("suspense contents")
+
+
+# A card charge on the credit account, listed under a made-up vendor.
+CARD_CHARGE = "8d647588-99aa-412c-8dee-ff0011223344"
+CARD_VENDOR = "Example Tools"
+LISTED = f"""\
+[vendors."{CARD_VENDOR}"]
+counterparty = ["ff660077-1188-4299-83aa-445566778899"]
+"""
+
+
+def vendor_world(wired, tmp_path, *, tagged: bool):
+    """A site with the vendor dimension and one submitted entry for the card charge, coded and 30 days old.
+
+    `tagged` says whether the entry's lines and ledger rows carry the vendor.
+    """
+    books = books_with_vendors(tmp_path, LISTED)
+    mercury = FakeMercury()
+    old = CLOCK - dt.timedelta(days=30)
+    mercury.rows[CREDIT] = [
+        dataclasses.replace(row, posted_at=old, created_at=old, gl_code_name="5204 Office Software")
+        if row.id == CARD_CHARGE
+        else row
+        for row in mercury.rows[CREDIT]
+    ]
+    site = FakeSite(companies=["Example Co"])
+    site.suppliers = [{"name": CARD_VENDOR, "supplier_name": CARD_VENDOR, "disabled": 0}]
+    site.dimensions = [{"name": "Supplier", "document_type": "Supplier", "fieldname": "vendor", "disabled": 0}]
+    entries = _Site()
+    for doctype in ("Journal Entry Account", "GL Entry"):
+        entries.documents[("Custom Field", f"{doctype}-vendor")] = {"dt": doctype, "fieldname": "vendor"}
+    vendor = CARD_VENDOR if tagged else None
+    accounts = [("2121 - Business Credit Card - VT", 0, 47.61), ("5204 - Office Software - VT", 47.61, 0)]
+    entries.documents[("Journal Entry", "JE-1")] = {
+        "company": "Example Co",
+        "posting_date": old.date().isoformat(),
+        "docstatus": 1,
+        "modified": "JE-1-modified",
+        TRANSACTION_ID_FIELD: CARD_CHARGE,
+        "accounts": [
+            {"name": f"JE-1-line-{index}", "idx": index + 1, "account": account, "vendor": vendor}
+            for index, (account, _, _) in enumerate(accounts)
+        ],
+    }
+    for index, (account, debit, credit) in enumerate(accounts):
+        entries.documents[("GL Entry", f"GL-JE-1-{index}")] = {
+            "voucher_type": "Journal Entry",
+            "voucher_no": "JE-1",
+            "company": "Example Co",
+            "is_cancelled": 0,
+            "account": account,
+            "debit": debit,
+            "credit": credit,
+            "vendor": vendor,
+        }
+    site.entries = entries
+    wired(mercury, site)
+    return books
+
+
+def test_the_vendor_section_passes_when_the_entry_carries_its_vendor(wired, tmp_path) -> None:
+    books = vendor_world(wired, tmp_path, tagged=True)
+
+    result = runner.invoke(app, ["--books", str(books), "health", "--target", "test"])
+
+    assert result.exit_code == 0, result.output
+    (line,) = [line for line in result.output.splitlines() if line.startswith("spend without a vendor")]
+    assert "PASS" in line
+    assert "every card charge and reimbursement carries its vendor" in line
+
+
+def test_an_aged_vendor_item_fails_the_command(wired, tmp_path) -> None:
+    books = vendor_world(wired, tmp_path, tagged=False)
+
+    result = runner.invoke(app, ["--books", str(books), "health", "--target", "test"])
+
+    assert result.exit_code == 1, result.output
+    (line,) = [line for line in result.output.splitlines() if line.startswith("spend without a vendor")]
+    assert "FAIL" in line
+    assert f"JE-1 submitted without its vendor {CARD_VENDOR}; run runningtab vendors backfill-entries" in result.output
+    # Every other section is as clean as the passing run's: this item alone fails it.
+    assert "1 failed" in result.output

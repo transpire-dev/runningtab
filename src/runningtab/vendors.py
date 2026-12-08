@@ -47,7 +47,7 @@ class VendorsError(ValueError):
     """`vendors.toml` is not a vocabulary runningtab can read."""
 
 
-def _normalise(name: str) -> str:
+def normalise(name: str) -> str:
     """Names are compared case-insensitively with runs of whitespace collapsed, as Mercury account names are."""
     return " ".join(name.split()).casefold()
 
@@ -103,7 +103,7 @@ class Vendors:
 
     def vendor_for_memo(self, name: str) -> str | None:
         """The vendor a reimbursement memo's merchant name belongs to."""
-        return self.memos.get(_normalise(name))
+        return self.memos.get(normalise(name))
 
     def counterparty_ids_of(self, vendor: str) -> tuple[str, ...]:
         """The counterparty ids listed under a vendor."""
@@ -178,10 +178,10 @@ def _parse_vendors_table(vendors: Any, problems: list[str]) -> tuple[tuple[str, 
         if not name.strip():
             problems.append(f"{where}: a vendor name must not be empty")
             continue
-        if _normalise(name) in seen_names:
-            problems.append(f"{where}: {seen_names[_normalise(name)]} and {name} are one vendor")
+        if normalise(name) in seen_names:
+            problems.append(f"{where}: {seen_names[normalise(name)]} and {name} are one vendor")
             continue
-        seen_names[_normalise(name)] = name
+        seen_names[normalise(name)] = name
         names.append(name)
         if not isinstance(entry, dict):
             problems.append(f"{where}: must be a table")
@@ -193,7 +193,7 @@ def _parse_vendors_table(vendors: Any, problems: list[str]) -> tuple[tuple[str, 
             else:
                 counterparties[cid] = name
         for memo in _strings(entry.get("reimbursement", []), f"{where}.reimbursement", problems):
-            key = _normalise(memo)
+            key = normalise(memo)
             if key in memos:
                 problems.append(_twice(where, "reimbursement name", memo, memos[key], name))
             else:
@@ -222,7 +222,11 @@ def load_vendors(path: pathlib.Path) -> Vendors | None:
     """The vocabulary at `path`, or None when the books directory has no `vendors.toml`."""
     if not path.exists():
         return None
-    return parse_vendors(path.read_text(encoding="utf-8"), source=str(path))
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise VendorsError(f"{path}: not valid UTF-8 ({exc.reason} at byte {exc.start})") from exc
+    return parse_vendors(text, source=str(path))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -327,7 +331,7 @@ def unlisted(
 
     def note(gap: Gap, name: str, counterparty_id: str | None, transaction: Transaction) -> None:
         age = (now - (transaction.posted_at or transaction.created_at)).days
-        key = (gap, _normalise(name), counterparty_id)
+        key = (gap, normalise(name), counterparty_id)
         first, ids, oldest = found.get(key, (name, [], age))
         found[key] = (first, [*ids, transaction.id], max(oldest, age))
 
