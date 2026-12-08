@@ -24,6 +24,7 @@ import runningtab.access as access_module
 from runningtab.access import (
     GRANTS,
     MUTATING_PTYPES,
+    READER_GRANTS,
     READER_PROHIBITED,
     KeyRotationFailedError,
     check_credential,
@@ -429,3 +430,15 @@ def test_a_bot_denied_write_and_delete_on_cash_forecast_passes(monkeypatch) -> N
     _install(monkeypatch, _Recording({}))
     assert check_credential(_FAKE_CONFIG, "Transpire").passed
     assert asked["Cash Forecast"] == frozenset({"write", "delete"})
+
+
+# --- the vendor dimension and the people a bank transaction links to ---------
+
+
+def test_the_bot_and_reader_may_read_the_vendor_dimension_and_shareholders() -> None:
+    # Both roles read both doctypes and write neither; the reader's write
+    # absence is proven through READER_PROHIBITED like every other doctype.
+    for doctype in ("Accounting Dimension", "Shareholder"):
+        assert _grants_by_doctype()[doctype] == frozenset({"read"})
+        assert {g.doctype: g.ptypes for g in READER_GRANTS}[doctype] == frozenset({"read"})
+        assert READER_PROHIBITED[doctype] == MUTATING_PTYPES
