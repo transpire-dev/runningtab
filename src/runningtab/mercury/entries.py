@@ -3,7 +3,10 @@
 New drafts carry their vendor from the start. Entries a person submitted before
 the vendor dimension existed do not, and this module decides, for each one,
 which of three things it is: a vendor to set, blank on purpose, or spend a
-person has to look at. It only reads; a later step writes the ones to set.
+person has to look at. `classify_entries` only reads. `apply_entry_vendors`
+writes the vendor on the entries to set, as an administrator, and `half_done`
+checks that ERPNext's repost carried it into the ledger rows and changed no
+account or amount.
 
 Two rules shape it. Every submitted entry gets exactly one verdict, because an
 entry missing from the plan is one nobody will ever look at. And a wrong vendor
@@ -27,16 +30,29 @@ the site there is no field to read, and the GL read is skipped.
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import datetime as dt
 import enum
-from collections.abc import Iterable
+import time
+from collections.abc import Callable, Iterable
+from decimal import Decimal
 from typing import Any
 
+from icedcoffee_sync.frappe.errors import FrappeError, PermissionError_, RateLimitError, TimestampMismatchError
+
+from runningtab.dimension import dimension_fields
 from runningtab.mercury.models import Transaction
-from runningtab.mercury.posting import BANK_TRANSACTION, JOURNAL_ENTRY, PAGE_ORDER, TRANSACTION_ID_FIELD, Ledger
+from runningtab.mercury.posting import (
+    BANK_TRANSACTION,
+    JOURNAL_ENTRY,
+    PAGE_ORDER,
+    TRANSACTION_ID_FIELD,
+    Ledger,
+    plain_message,
+)
 from runningtab.mercury.vouchers import RECONCILED
-from runningtab.period.lock import LockState
+from runningtab.period.lock import LockState, read_lock
 from runningtab.vendors import Gap, VendorSite, is_vendor_spend, unlisted
 
 GL_ENTRY = "GL Entry"
@@ -44,6 +60,17 @@ GL_ENTRY = "GL Entry"
 UNTRACED = "no Mercury transaction reaches it"
 DIFFERENT_VENDORS = "its transactions name different vendors"
 NOT_SPEND = "not a card charge or reimbursement"
+
+WRITTEN = "written"
+CHANGED = "changed since it was read; left"
+CLOSED_SINCE = "closed since it was planned; left"
+
+LINES_NOT_TAGGED = "lines not tagged"
+ROWS_CHANGED = "ledger rows changed"
+ROWS_NOT_TAGGED = "ledger rows not tagged"
+
+_ACCOUNTS_SETTINGS = "Accounts Settings"
+_JOURNAL_ENTRY_ACCOUNT = "Journal Entry Account"
 
 
 class EntryGroup(enum.StrEnum):
@@ -84,6 +111,20 @@ class EntryVerdict:
     lines: tuple[tuple[str, str, str], ...]
     modified: str
     ledger_rows: tuple[tuple[str, str, str], ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class EntryWrite:
+    """What became of one verdict when the plan was applied.
+
+    `ledger_before` is the entry's live GL rows as (row name, account, debit,
+    credit), read just before its write; empty for an entry not written. It
+    is what `half_done` holds the repost to.
+    """
+
+    verdict: EntryVerdict
+    result: str
+    ledger_before: tuple[tuple[str, str, Decimal, Decimal], ...]
 
 
 def classify_entries(
@@ -261,3 +302,154 @@ def _state(
     if lock.closed_through is not None and posting_date <= lock.closed_through:
         return EntryState.CLOSED
     return EntryState.SET
+
+
+# --- writing the vendor on submitted entries ----------------------------------
+
+
+def repost_refusals(admin: Ledger, field: str) -> list[str]:
+    """Why a vendor written on a submitted entry would not reach its ledger rows; empty when it would.
+
+    ERPNext reposts a submitted Journal Entry's GL rows when a dimension on
+    its lines changes, but only if Journal Entry is a repost Allowed DocType,
+    and the line field can change after submit only if the dimension was
+    created while it was one. With the immutable ledger on this command
+    rewrites nothing: that setting says the ledger's past rows stay as they are.
+    """
+    settings = admin.get(_ACCOUNTS_SETTINGS, _ACCOUNTS_SETTINGS)
+    refusals = []
+    if int(settings.get("enable_immutable_ledger") or 0) == 1:
+        refusals.append(
+            "Accounts Settings has Enable Immutable Ledger on; "
+            "this command does not rewrite a submitted entry's ledger rows while it is"
+        )
+    if not any(row.get("document_type") == JOURNAL_ENTRY for row in settings.get("repost_allowed_types") or []):
+        refusals.append(
+            "Journal Entry is not in Accounts Settings' repost Allowed DocTypes, "
+            "so ERPNext would refuse to repost a submitted entry's ledger rows"
+        )
+    line_field = dimension_fields(admin, field).get(_JOURNAL_ENTRY_ACCOUNT)
+    if line_field is None:
+        refusals.append(
+            f"{_JOURNAL_ENTRY_ACCOUNT} has no {field} field; run `runningtab vendors install-dimension` first"
+        )
+    elif int(line_field.get("allow_on_submit") or 0) != 1:
+        refusals.append(
+            f"the {field} field on {_JOURNAL_ENTRY_ACCOUNT} cannot change after submit; "
+            "ERPNext decided that when the dimension was created"
+        )
+    return refusals
+
+
+def apply_entry_vendors(
+    admin: Ledger, verdicts: Iterable[EntryVerdict], field: str, *, company: str
+) -> list[EntryWrite]:
+    """Write the vendor on each `SET` entry, and report every verdict with what became of it.
+
+    Each line goes back exactly as read with only `field` changed -- its name
+    too, so ERPNext edits the rows it has rather than replacing them -- and
+    the save carries the `modified` the plan read, so an entry a person
+    touched since is refused, not overwritten. ERPNext sees a dimension
+    change on a submitted entry and queues the repost of its GL rows itself.
+
+    Before each write Books Closed Through is read again, one Company read per
+    entry: a quarter closed while the run sat at its prompt must not have its
+    ledger rows rewritten. The entry's live GL rows are read next, so
+    `half_done` can prove the repost kept every account and amount.
+
+    A refusal of one entry is that entry's result and the rest go on; a site
+    throttling us or refusing the credential ends the run, since every
+    remaining entry would be told the same thing.
+    """
+    writes: list[EntryWrite] = []
+    for verdict in verdicts:
+        if verdict.group is not EntryGroup.VENDOR or verdict.state is not EntryState.SET:
+            writes.append(EntryWrite(verdict, str(verdict.state or verdict.group), ()))
+            continue
+        try:
+            writes.append(_write_vendor(admin, verdict, field, company))
+        except RateLimitError, PermissionError_:
+            raise
+        except TimestampMismatchError:
+            writes.append(EntryWrite(verdict, CHANGED, ()))
+        except FrappeError as exc:
+            writes.append(EntryWrite(verdict, plain_message(str(exc)), ()))
+    return writes
+
+
+def _write_vendor(admin: Ledger, verdict: EntryVerdict, field: str, company: str) -> EntryWrite:
+    lock = read_lock(admin, company)
+    if lock.closed_through is not None and verdict.posting_date <= lock.closed_through:
+        return EntryWrite(verdict, CLOSED_SINCE, ())
+    doc = admin.get(JOURNAL_ENTRY, verdict.journal_entry)
+    if int(doc.get("docstatus") or 0) != 1 or str(doc.get("modified") or "") != verdict.modified:
+        return EntryWrite(verdict, CHANGED, ())
+    before = tuple(
+        (str(row.get("name") or ""), *_amounts(row)) for row in _entry_ledger_rows(admin, verdict.journal_entry)
+    )
+    lines = [{**line, field: verdict.supplier} for line in doc.get("accounts") or ()]
+    admin.update(JOURNAL_ENTRY, verdict.journal_entry, {"accounts": lines, "modified": verdict.modified})
+    return EntryWrite(verdict, WRITTEN, before)
+
+
+def half_done(
+    admin: Ledger,
+    written: Iterable[EntryWrite],
+    field: str,
+    *,
+    timeout_s: float = 900.0,
+    poll_s: float = 15.0,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> list[tuple[EntryVerdict, str]]:
+    """The written entries the repost has not finished, each with what is wrong, once `timeout_s` runs out.
+
+    ERPNext reposts in a background job, so this asks again every `poll_s`
+    until every entry's lines and live GL rows all carry its Supplier and
+    those rows hold the same accounts and amounts as before the write. Rows
+    are compared by (account, debit, credit) and never by name: a repost
+    replaces the rows, so their names change. Writes whose result is not
+    `WRITTEN` changed nothing and are not checked.
+    """
+    pending = [write for write in written if write.result == WRITTEN]
+    deadline = clock() + timeout_s
+    while True:
+        wrong = [(write, _what_is_wrong(admin, write, field)) for write in pending]
+        wrong = [(write, why) for write, why in wrong if why]
+        if not wrong:
+            return []
+        if clock() >= deadline:
+            return [(write.verdict, why) for write, why in wrong]
+        pending = [write for write, _ in wrong]
+        sleep(poll_s)
+
+
+def _what_is_wrong(admin: Ledger, write: EntryWrite, field: str) -> str:
+    """Each thing wrong with a written entry, joined by "; "; empty when it is tagged with its amounts intact."""
+    supplier = write.verdict.supplier
+    lines = admin.get(JOURNAL_ENTRY, write.verdict.journal_entry).get("accounts") or []
+    rows = list(_entry_ledger_rows(admin, write.verdict.journal_entry, field))
+    reasons = []
+    if not lines or any(line.get(field) != supplier for line in lines):
+        reasons.append(LINES_NOT_TAGGED)
+    before = collections.Counter((account, debit, credit) for _, account, debit, credit in write.ledger_before)
+    if collections.Counter(_amounts(row) for row in rows) != before:
+        reasons.append(ROWS_CHANGED)
+    if not rows or any(row.get(field) != supplier for row in rows):
+        reasons.append(ROWS_NOT_TAGGED)
+    return "; ".join(reasons)
+
+
+def _entry_ledger_rows(ledger: Ledger, entry: str, *fields: str) -> Iterable[dict[str, Any]]:
+    """One entry's live GL rows, with their accounts and amounts and any `fields` asked for."""
+    return ledger.iter_all(
+        GL_ENTRY,
+        fields=["name", "account", "debit", "credit", *fields],
+        filters=[["voucher_type", "=", JOURNAL_ENTRY], ["voucher_no", "=", entry], ["is_cancelled", "=", 0]],
+        order_by=PAGE_ORDER,
+    )
+
+
+def _amounts(row: dict[str, Any]) -> tuple[str, Decimal, Decimal]:
+    """(account, debit, credit); the site sends amounts as JSON numbers, read through `str` so 41.99 stays 41.99."""
+    return str(row.get("account") or ""), Decimal(str(row.get("debit") or 0)), Decimal(str(row.get("credit") or 0))

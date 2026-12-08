@@ -142,6 +142,21 @@ runningtab vendors backfill-bank --target books --apply
 
 The plan has one `set` line per Bank Transaction that would get a party, and a `left` line for each it will not touch: one that already names another party, is a draft, is cancelled, or is one of several for the same Mercury transaction. `--apply` writes only the `set` lines, after you confirm. Run it again after you add a name to `vendors.toml`.
 
+Journal Entries submitted before the dimension existed carry no vendor. Print the plan, then apply it. Both run as the administrator, because the bot may not change a submitted entry:
+
+```sh
+runningtab vendors backfill-entries --target books
+runningtab vendors backfill-entries --target books --apply
+```
+
+The command reads every Mercury transaction. It refuses before planning until the dimension is installed, Journal Entry is in **Repost Allowed DocTypes**, and **Enable Immutable Ledger** is off. The plan lists every submitted entry under one of three groups, each with its count:
+
+- `vendor to set`: the entry traces to spend from one listed vendor. `set` lines are what `--apply` writes, and `same` lines already carry the vendor. A `left` line is not touched: a line already names another vendor, the lines carry the vendor but the ledger rows do not (shown with a link to the desk's Repost Accounting Ledger list), or the entry is dated on or before Books Closed Through. A closed-period entry waits for the reopen procedure.
+- `blank on purpose`: the entry's money is not a card charge or reimbursement, such as a transfer or a member's capital, so it has no vendor.
+- `needs a person`: the vendor cannot be established. For example, no Mercury transaction reaches the entry, a bank line matched to it did not come from Mercury, its vendor is not listed or has no Supplier, or its transactions name different vendors.
+
+`--apply` asks first, then writes the vendor on the `set` entries and changes nothing else. It leaves an entry a person changed since the plan, or one whose period closed since. ERPNext then reposts each entry's ledger rows in a background job. The command waits up to fifteen minutes for every written entry's ledger rows to carry the vendor with the same accounts and amounts, and exits 1 naming each entry left half done. How a person re-queues a half-done entry's repost is settled at the test-site rehearsal and is not written here yet.
+
 Continue with [daily reconciliation](daily.md).
 
 ## Rotating a key

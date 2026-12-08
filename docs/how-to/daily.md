@@ -94,7 +94,7 @@ Health reads only and prints seven sections, or eight when the books directory h
 Each item in `spend without a vendor, aged` names its fix:
 
 - A name `vendors.toml` does not list: add it to the file. The item clears once the name is listed and the entry carries the vendor.
-- An entry submitted without its vendor: run the `vendors backfill-entries` command. Listing the name later does not clear it; only tagging the entry does.
+- An entry submitted without its vendor: run `runningtab vendors backfill-entries`. Listing the name later does not clear it; only tagging the entry does.
 - An entry whose lines carry the vendor but whose ledger rows do not: the repost did not finish. Check ERPNext's Repost Accounting Ledger page.
 - An entry that names a different vendor, or traces to transactions naming different vendors: a person decides which.
 - An untagged entry dated in a closed period: it waits for the reopen procedure.

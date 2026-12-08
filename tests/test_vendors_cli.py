@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import functools
+import itertools
 import json
 import os
 import pathlib
+import re
 import shutil
 
 import httpx2
@@ -16,10 +18,14 @@ from typer.testing import CliRunner
 from runningtab import cli
 from runningtab.cli import app
 from runningtab.dimension import install_vendor_dimension
+from runningtab.mercury.entries import half_done
+from runningtab.mercury.ingest import read_everything
 from tests.conftest import EXAMPLE_BOOKS_DIR, VENDORS_TOML
 from tests.test_mercury_backfill import post_line
+from tests.test_mercury_entries import FIELD, repost, repost_ready, submit
 from tests.test_mercury_ingest import _Bank, _mercury_for
 from tests.test_mercury_posting import _Site
+from tests.test_mercury_vouchers import rows
 
 runner = CliRunner()
 
@@ -505,3 +511,244 @@ def test_backfill_bank_without_vendors_toml_says_so(tmp_path: pathlib.Path, monk
     assert result.exit_code == 1
     assert "no vendors.toml in" in result.output
     assert site.requests == []
+
+
+# --- backfill-entries --------------------------------------------------------
+
+
+def _ticking(step: float):
+    """A clock that moves `step` seconds every time it is read."""
+    return itertools.count(0.0, step).__next__
+
+
+def _check_repost(monkeypatch: pytest.MonkeyPatch, *, sleep=lambda _s: None, step: float = 1000.0) -> None:
+    """The real `half_done`, with its wait replaced: `sleep` is when ERPNext's repost job would run."""
+    monkeypatch.setattr(cli, "half_done", functools.partial(half_done, sleep=sleep, clock=_ticking(step)))
+
+
+def _entries_world(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, *, closed_through: str | None = None
+) -> tuple[_Site, list[bool], _Bank]:
+    """A site an administrator has readied for repost, and the Mercury fake.
+
+    The list records each reader-or-bot credential the command asked for; the
+    command runs as the administrator, so it stays empty. No repost job runs
+    unless a test's `_check_repost` makes one.
+    """
+    site, asked = _backfill_world(tmp_path, monkeypatch)
+    bank = _Bank()
+    monkeypatch.setattr(cli, "MercuryClient", lambda cfg: _mercury_for(bank))
+    config = SiteConfig(url="https://x.test", api_key="k", api_secret="s")  # noqa: S106
+    monkeypatch.setattr(cli, "admin_config", lambda books_site, target: config)
+    repost_ready(site)
+    site.documents[("Accounting Dimension", "Vendor")] = {
+        "document_type": "Supplier",
+        "fieldname": FIELD,
+        "disabled": 0,
+    }
+    site.documents[("Company", "Example Co")] = {
+        "accounts_frozen_till_date": closed_through,
+        "role_allowed_for_frozen_entries": None,
+    }
+    _check_repost(monkeypatch)
+    return site, asked, bank
+
+
+def _journal_entry_lists(site: _Site) -> list[httpx2.Request]:
+    return [r for r in site.requests if r.method == "GET" and r.url.path.replace("%20", " ").endswith("/Journal Entry")]
+
+
+def test_backfill_entries_plan_accounts_for_every_submitted_entry(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, posting_ctx
+) -> None:
+    site, asked, _ = _entries_world(tmp_path, monkeypatch, closed_through="2026-08-11")
+    saas = rows()["txn_card_saas"]  # 2026-08-10, inside the closed period
+    submit(site, "JE-SAME", saas, "5204", posting_ctx, vendors=("Microsoft", "Microsoft"))
+    submit(site, "JE-OTHER", saas, "5204", posting_ctx, vendors=("JetBrains", None))
+    submit(
+        site,
+        "JE-HALF",
+        saas,
+        "5204",
+        posting_ctx,
+        vendors=("Microsoft", "Microsoft"),
+        ledger_vendors=("Microsoft", None),
+    )
+    submit(site, "JE-CLOSED", saas, "5204", posting_ctx)
+    submit(site, "JE-PURPOSE", rows()["txn_transfer_out"], "1112", posting_ctx)
+    submit(site, "JE-PERSON", saas, "5204", posting_ctx, linked=False)
+    submit(site, "JE-SET", rows()["txn_card_ai"], "5204", posting_ctx)  # 2026-08-16, open
+    submit(site, "JE-DRAFT", rows()["txn_card_ai"], "5204", posting_ctx, docstatus=0)
+
+    result = runner.invoke(app, ["vendors", "backfill-entries", "--target", "test"])
+    assert result.exit_code == 0, result.output
+    out = result.output
+    assert "  set   JE-SET  2026-08-16  JetBrains  2 lines" in out
+    assert "  same  JE-SAME  2026-08-10  Microsoft" in out
+    assert "  left  JE-OTHER  2026-08-10  a line names another vendor" in out
+    assert (
+        "  left  JE-HALF  2026-08-10  lines carry the vendor, ledger rows do not  "
+        "https://x.test/app/repost-accounting-ledger"
+    ) in out
+    assert "  left  JE-CLOSED  2026-08-10  dated on or before Books Closed Through" in out
+    assert "  left  JE-PURPOSE  2026-08-12  internalTransfer: not a card charge or reimbursement" in out
+    assert "  left  JE-PERSON  2026-08-10  no Mercury transaction reaches it" in out
+    assert "JE-DRAFT" not in out
+
+    groups = dict(re.findall(r"^(vendor to set|blank on purpose|needs a person): (\d+)$", out, re.MULTILINE))
+    assert groups == {"vendor to set": "5", "blank on purpose": "1", "needs a person": "1"}
+    states = re.findall(r"^ +(\d+)  (set|already set|left: .+)$", out, re.MULTILINE)
+    assert len(states) == 5
+    assert all(count == "1" for count, _ in states)
+    assert sum(int(count) for count, _ in states) == int(groups["vendor to set"])
+    assert sum(int(count) for count in groups.values()) == 7
+    assert "7 submitted entries" in out
+
+    assert asked == []
+    assert _puts(site) == []
+
+
+def test_backfill_entries_reads_every_mercury_transaction(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, posting_ctx
+) -> None:
+    site, _, bank = _entries_world(tmp_path, monkeypatch)
+    submit(site, "JE-SET", rows()["txn_card_ai"], "5204", posting_ctx)
+    result = runner.invoke(app, ["vendors", "backfill-entries", "--target", "test"])
+    assert result.exit_code == 0, result.output
+    everything = _Bank()
+    with _mercury_for(everything) as mercury:
+        read_everything(mercury)
+    assert [str(r.url) for r in bank.requests] == [str(r.url) for r in everything.requests]
+
+
+@pytest.mark.parametrize(
+    ("setup", "words"),
+    [
+        ({"immutable": 1}, "Enable Immutable Ledger"),
+        ({"allowed": ()}, "repost Allowed DocTypes"),
+        ({"allow_on_submit": 0}, "after submit"),
+    ],
+)
+def test_backfill_entries_refuses_a_site_that_cannot_repost_before_planning(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, posting_ctx, setup: dict, words: str
+) -> None:
+    site, _, bank = _entries_world(tmp_path, monkeypatch)
+    repost_ready(site, **setup)
+    submit(site, "JE-SET", rows()["txn_card_ai"], "5204", posting_ctx)
+    result = runner.invoke(app, ["vendors", "backfill-entries", "--target", "test", "--apply", "--yes"])
+    assert result.exit_code == 1
+    assert "refused: " in result.output
+    assert words in result.output
+    assert _journal_entry_lists(site) == []
+    assert bank.requests == []
+    assert _puts(site) == []
+
+
+def test_backfill_entries_refuses_a_site_without_the_dimension(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site, _, _ = _entries_world(tmp_path, monkeypatch)
+    del site.documents[("Accounting Dimension", "Vendor")]
+    result = runner.invoke(app, ["vendors", "backfill-entries", "--target", "test"])
+    assert result.exit_code == 1
+    assert "refused: " in result.output
+    assert "runningtab vendors install-dimension" in result.output
+    assert _journal_entry_lists(site) == []
+
+
+def test_backfill_entries_apply_writes_the_set_entries_and_checks_the_repost(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, posting_ctx
+) -> None:
+    site, asked, _ = _entries_world(tmp_path, monkeypatch)
+    _check_repost(monkeypatch, sleep=lambda _s: repost(site, "JE-SET"), step=1.0)
+    submit(site, "JE-SET", rows()["txn_card_ai"], "5204", posting_ctx)
+    submit(site, "JE-SAME", rows()["txn_card_saas"], "5204", posting_ctx, vendors=("Microsoft", "Microsoft"))
+    result = runner.invoke(app, ["vendors", "backfill-entries", "--target", "test", "--apply", "--yes"])
+    assert result.exit_code == 0, result.output
+    assert [r.url.path.split("/")[-1] for r in _puts(site)] == ["JE-SET"]
+    assert "  written  JE-SET" in result.output
+    assert "every written entry's ledger rows carry the vendor" in result.output
+    assert all(line[FIELD] == "JetBrains" for line in site.documents[("Journal Entry", "JE-SET")]["accounts"])
+    assert asked == []
+
+
+def test_backfill_entries_names_a_half_done_entry_with_the_desk_link_and_exits_1(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, posting_ctx
+) -> None:
+    site, _, _ = _entries_world(tmp_path, monkeypatch)
+    submit(site, "JE-SET", rows()["txn_card_ai"], "5204", posting_ctx)
+    result = runner.invoke(app, ["vendors", "backfill-entries", "--target", "test", "--apply", "--yes"])
+    assert result.exit_code == 1
+    assert "  written  JE-SET" in result.output
+    assert "half done: 1" in result.output
+    assert "  half  JE-SET  ledger rows not tagged  https://x.test/app/repost-accounting-ledger" in result.output
+
+
+def test_backfill_entries_apply_asks_first_and_a_no_writes_nothing(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, posting_ctx
+) -> None:
+    site, _, _ = _entries_world(tmp_path, monkeypatch)
+    submit(site, "JE-SET", rows()["txn_card_ai"], "5204", posting_ctx)
+    result = runner.invoke(app, ["vendors", "backfill-entries", "--target", "test", "--apply"], input="n\n")
+    assert result.exit_code == 1
+    assert "write the vendor on 1 submitted entries?" in result.output
+    assert "aborted" in result.output
+    assert _puts(site) == []
+
+
+def test_backfill_entries_a_refused_entry_is_its_result_and_the_rest_carry_on(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, posting_ctx
+) -> None:
+    site, _, _ = _entries_world(tmp_path, monkeypatch)
+    _check_repost(monkeypatch, sleep=lambda _s: repost(site, "JE-B"), step=1.0)
+    submit(site, "JE-A", rows()["txn_card_ai"], "5204", posting_ctx)
+    submit(site, "JE-B", rows()["txn_card_ai"], "5204", posting_ctx)
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "PUT" and request.url.path.split("/")[-1] == "JE-A":
+            site.requests.append(request)
+            message = "Not allowed to change <strong>Vendor</strong> after submission"
+            return httpx2.Response(417, json={"errors": [{"type": "ValidationError", "message": message}]})
+        return site.handler(request)
+
+    monkeypatch.setattr(cli, "Client", lambda cfg: Client(cfg, transport=httpx2.MockTransport(handler)))
+    result = runner.invoke(app, ["vendors", "backfill-entries", "--target", "test", "--apply", "--yes"])
+    assert result.exit_code == 1
+    assert "  refused  JE-A  Not allowed to change Vendor after submission" in result.output
+    assert "  written  JE-B" in result.output
+    assert "every written entry's ledger rows carry the vendor" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_backfill_entries_a_revoked_credential_stops_the_run_in_a_sentence(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, posting_ctx
+) -> None:
+    site, _, _ = _entries_world(tmp_path, monkeypatch)
+    submit(site, "JE-A", rows()["txn_card_ai"], "5204", posting_ctx)
+    submit(site, "JE-B", rows()["txn_card_ai"], "5204", posting_ctx)
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "PUT" and request.url.path.split("/")[-1] == "JE-B":
+            site.requests.append(request)
+            message = "Not permitted to write <strong>Journal Entry</strong>"
+            return httpx2.Response(403, json={"errors": [{"type": "PermissionError", "message": message}]})
+        return site.handler(request)
+
+    monkeypatch.setattr(cli, "Client", lambda cfg: Client(cfg, transport=httpx2.MockTransport(handler)))
+    result = runner.invoke(app, ["vendors", "backfill-entries", "--target", "test", "--apply", "--yes"])
+    assert result.exit_code == 1
+    assert "stopped: the site refused the credential: Not permitted to write Journal Entry" in result.output
+    assert "written before it: JE-A" in result.output
+    assert "Traceback" not in result.output
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+
+
+def test_backfill_entries_with_nothing_to_set_does_not_ask(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, posting_ctx
+) -> None:
+    site, _, _ = _entries_world(tmp_path, monkeypatch)
+    submit(site, "JE-SAME", rows()["txn_card_saas"], "5204", posting_ctx, vendors=("Microsoft", "Microsoft"))
+    result = runner.invoke(app, ["vendors", "backfill-entries", "--target", "test", "--apply"])
+    assert result.exit_code == 0, result.output
+    assert "nothing to set" in result.output
+    assert _puts(site) == []
