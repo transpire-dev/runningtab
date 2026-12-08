@@ -23,7 +23,7 @@ from runningtab.mercury.entries import half_done
 from runningtab.mercury.ingest import read_everything
 from tests.conftest import EXAMPLE_BOOKS_DIR, VENDORS_TOML
 from tests.test_mercury_backfill import post_line
-from tests.test_mercury_entries import FIELD, ListingSite, repost, repost_ready, submit
+from tests.test_mercury_entries import FIELD, repost, repost_ready, submit
 from tests.test_mercury_ingest import _Bank, _mercury_for
 from tests.test_mercury_posting import _Site
 from tests.test_mercury_vouchers import rows
@@ -536,7 +536,7 @@ def _entries_world(
     command runs as the administrator, so it stays empty. No repost job runs
     unless a test's `_check_repost` makes one.
     """
-    site, asked = _backfill_world(tmp_path, monkeypatch, site=ListingSite())
+    site, asked = _backfill_world(tmp_path, monkeypatch)
     bank = _Bank()
     monkeypatch.setattr(cli, "MercuryClient", lambda cfg: _mercury_for(bank))
     config = SiteConfig(url="https://x.test", api_key="k", api_secret="s")  # noqa: S106

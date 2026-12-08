@@ -532,7 +532,9 @@ def _what_is_wrong(admin: Ledger, pending: list[EntryWrite], field: str) -> list
         # fields; an un-aliased child `name` would overwrite the entry's.
         fields=["name as entry", "accounts.name as line", f"accounts.{field} as vendor"],
         filters=[["name", "in", names]],
-        order_by=PAGE_ORDER,
+        # The classification's order: by entry, then line position, so one
+        # entry's lines hold still across a page boundary.
+        order_by=f"{PAGE_ORDER}, accounts.idx asc",
     ):
         vendor_of_line[(str(row.get("entry") or ""), str(row.get("line") or ""))] = str(row.get("vendor") or "")
     rows_of: dict[str, list[dict[str, Any]]] = {}
