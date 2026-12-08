@@ -78,6 +78,8 @@ When you contest a charge, such as fraud, a duplicate, or a service billed after
 
 The age counts from the last time the account was empty, and the health section fails once the account has held a balance for over 90 days. Resolve the dispute before then, or journal the amount out. A chart that tags no account has nothing to age, and the section passes.
 
+If the site does not have the tagged account yet, the section reports an error that tells you to run `runningtab coa apply`. A credit balance, from a refund coded to the account when its charge was not, is listed with its minus sign and ages the same way. Watch for an unrelated refund coded here for exactly the amount of an open dispute: nothing in the ledger ties a refund to its charge, so the section reads the dispute as cleared and can pass while it is still open.
+
 ## Forecast capital
 
 Update `forecast.toml` in your [books directory](../reference/books-directory.md), then review:

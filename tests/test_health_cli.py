@@ -344,8 +344,9 @@ def test_a_test_url_outside_the_allowlist_is_reported_not_crashed(wired, monkeyp
 
 def test_a_mercury_response_it_cannot_read_is_reported_not_crashed(wired, monkeypatch) -> None:
     # A 200 carrying something other than the documented shape -- a proxy's
-    # error page, a truncated body. It makes one section ERROR; the other five
-    # still print, because a report that stops halfway answers nothing.
+    # error page, a truncated body. It makes the two sections that read the
+    # bank ERROR; the other five still print, because a report that stops
+    # halfway answers nothing.
     wired()
 
     def unreadable(config):

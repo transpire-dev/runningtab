@@ -362,10 +362,13 @@ def suspense_state(entries: Sequence[SuspenseEntry], as_of: dt.date) -> Suspense
 
     The balance returning to zero is the only evidence available that a run
     ended -- no ledger field links a reclassification back to what it
-    reverses -- so two unrelated entries of opposite sign read as a clear-out.
-    That costs the age and the listing, never the outcome: pass or fail is the
-    closing balance, which the walk does not change. Separating the two needs
-    provenance nothing writes yet.
+    reverses, or a refund back to its charge -- so two unrelated entries of
+    opposite sign and equal amount read as a clear-out. The closing balance is
+    right either way; the age, the open date and the listing are not. For a
+    caller whose outcome is the balance alone, as the suspense check's is,
+    that costs only the report. For a caller whose outcome depends on the age,
+    it can turn a fail into a pass. Separating the two needs provenance
+    nothing writes yet.
     """
     balance = Decimal(0)
     open_since: dt.date | None = None
@@ -445,7 +448,10 @@ def check_pending_resolution(
     there an open balance is unfinished bookkeeping, here it is a charge the
     company is contesting and is waiting on someone else to settle. A credit
     balance is aged the same way: it is a refund coded here whose charge was
-    not, and just as much someone's to resolve.
+    not, and just as much someone's to resolve. Because the outcome rests on
+    the age, an unrelated refund coded here for exactly a disputed charge's
+    amount reads as that dispute cleared, so the section can pass, or report
+    a younger account, while the dispute is still open (see `suspense_state`).
     """
     if state.is_empty:
         return Check(
