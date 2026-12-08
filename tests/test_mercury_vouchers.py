@@ -137,6 +137,56 @@ def test_an_uncoded_row_drafts_nothing_and_is_not_reported(chart) -> None:
     assert coded_account(coded(None), chart) == (None, None)
 
 
+# --- the pending-resolution account -------------------------------------------
+
+# The example chart tags 1144; 1143 beside it is an ordinary asset account.
+DISPUTED_CODE = "1144 - Disputed Charges (pending resolution)"
+# A card charge the company contests, settled on the card account (2121).
+CARD_CHARGE = "txn_card_saas"
+
+
+def test_a_charge_coded_to_the_pending_resolution_account_drafts_a_voucher() -> None:
+    # The tag is what earns the account a voucher, never its number: an asset
+    # account the chart does not tag drafts nothing, and a chart loaded
+    # without naming the tagged account drafts nothing for it either.
+    accounts = load_chart(EXAMPLE_BOOKS.chart_path)
+    chart = Chart.load(accounts, pending_resolution="1144")
+    assert chart.drafts_a_voucher("1144")
+    assert not chart.drafts_a_voucher("1143")
+    assert not Chart.load(accounts).drafts_a_voucher("1144")
+
+
+def test_a_row_coded_to_the_pending_resolution_account_is_placed(chart) -> None:
+    assert coded_account(coded(DISPUTED_CODE, transaction_id=CARD_CHARGE), chart) == ("1144", None)
+
+
+def test_a_disputed_card_charge_drafts_the_entry_an_expense_would(posting_ctx, ledger, site) -> None:
+    # Money out: the card balance grows and so does what we are owed back.
+    charge = coded(DISPUTED_CODE, transaction_id=CARD_CHARGE)
+    assert charge.amount == Decimal("-29.00")
+    report = draft_vouchers([charge], posting_ctx, ledger, own_account_ids=OWN_ACCOUNTS)
+    assert report.attention == []
+    assert len(report.drafted) == 1
+    card_line, disputed_line = vouchers_on(site)[0]["accounts"]
+    assert card_line["account"] == "2121 - Business Credit Card - T"
+    assert disputed_line["account"] == "1144 - Disputed Charges (pending resolution) - T"
+    assert card_line["credit_in_account_currency"] == disputed_line["debit_in_account_currency"] == 29.0
+    assert card_line["debit_in_account_currency"] == disputed_line["credit_in_account_currency"] == 0
+
+
+def test_a_refund_coded_to_the_pending_resolution_account_drafts_the_reverse(posting_ctx, ledger, site) -> None:
+    # Money in: the vendor's refund lands on the card and clears what we were owed.
+    refund = coded(DISPUTED_CODE, transaction_id=CARD_CHARGE, amount=Decimal("20.00"))
+    report = draft_vouchers([refund], posting_ctx, ledger, own_account_ids=OWN_ACCOUNTS)
+    assert report.attention == []
+    assert len(report.drafted) == 1
+    card_line, disputed_line = vouchers_on(site)[0]["accounts"]
+    assert card_line["account"] == "2121 - Business Credit Card - T"
+    assert disputed_line["account"] == "1144 - Disputed Charges (pending resolution) - T"
+    assert card_line["debit_in_account_currency"] == disputed_line["credit_in_account_currency"] == 20.0
+    assert card_line["credit_in_account_currency"] == disputed_line["debit_in_account_currency"] == 0
+
+
 def test_one_half_of_a_transfer_gets_no_voucher_of_its_own(posting_ctx, ledger, site) -> None:
     # One economic event seen twice. A voucher per leg double-counts a
     # balance-sheet movement, so a leg is only ever drafted as half of a pair.

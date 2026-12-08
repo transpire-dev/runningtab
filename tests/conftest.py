@@ -25,7 +25,7 @@ from icedcoffee_sync.frappe.client import SiteConfig
 
 from runningtab import cli
 from runningtab.books import BOOKS_ENV, Books, load_books, resolve_books
-from runningtab.chart import load_chart
+from runningtab.chart import load_chart, load_chart_entries, pending_resolution_account
 from runningtab.mercury.client import MercuryClient
 from runningtab.mercury.mapping import Mapping, parse_mapping
 from runningtab.mercury.models import Transaction, parse_transaction
@@ -231,6 +231,9 @@ ACCOUNT_DOCUMENT_NAMES = {
     "5215": "5215 - Phone & Internet (Verizon, Comcast) - T",
     "5216": "5216 - Travel / Conferences & Professional Development - T",
     "3110": "3110 - Capital Contribution - Member 1 - T",
+    # The account a contested charge is coded to: an asset, drafted like an
+    # expense because the company expects the money back.
+    "1144": "1144 - Disputed Charges (pending resolution) - T",
     # Card cashback, booked by a person as income: what a payee's history can
     # propose that a Mercury code never drafts.
     "4210": "4210 - Interest Income - T",
@@ -292,8 +295,11 @@ def posting_ctx(mercury_mapping: Mapping) -> PostingContext:
 
 
 def example_chart() -> Chart:
-    """The example books' postable accounts, as the voucher pass reads them."""
-    return Chart.load(load_chart(EXAMPLE_BOOKS.chart_path))
+    """The example books' postable accounts and pending-resolution account, as the voucher pass reads them."""
+    entries = load_chart_entries(EXAMPLE_BOOKS.chart_path)
+    tagged = pending_resolution_account(entries)
+    assert tagged is not None, "the example chart tags a pending-resolution account"
+    return Chart.load([entry.account for entry in entries], pending_resolution=tagged.number)
 
 
 # The period builders' tests run on GL Entries captured from the disposable

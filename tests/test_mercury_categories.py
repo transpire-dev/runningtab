@@ -16,7 +16,7 @@ from decimal import Decimal
 import httpx2
 import pytest
 
-from runningtab.chart import load_chart, load_chart_entries
+from runningtab.chart import load_chart, load_chart_entries, pending_resolution_account
 from runningtab.gl_codes import gl_code_csv, gl_code_name
 from runningtab.mercury.categories import (
     CARD_SPEND,
@@ -101,8 +101,24 @@ def test_groups_are_never_offered() -> None:
     assert not groups & set(_wanted())
 
 
+def test_the_pending_resolution_account_is_a_category_for_card_and_other() -> None:
+    # A disputed charge arrives as card spend or as a wire or ACH, and its
+    # refund as a credit on the same account. A reimbursement is a person's
+    # own spend paid back, never a vendor's charge the company is contesting.
+    category = _wanted()["1144"]
+    assert category.flags == {CARD_SPEND: True, REIMBURSEMENTS: False, OTHER: True}
+    assert category.flag_label == "C-O"
+
+
+def test_an_untagged_asset_account_still_gets_no_category() -> None:
+    # 1143 sits beside the tagged account in the chart; only the tag earns a category.
+    assert "1143" not in _wanted()
+
+
 def test_assets_liabilities_and_distributions_are_not_offered() -> None:
-    wanted = set(_wanted())
+    tagged = pending_resolution_account(load_chart_entries(EXAMPLE_BOOKS.chart_path))
+    assert tagged is not None
+    wanted = set(_wanted()) - {tagged.number}
     assert not {n for n in wanted if n.startswith(("1", "2"))}
     # 32xx is member distributions: not an expense, not payroll, and not
     # something a person codes at a card reader.
