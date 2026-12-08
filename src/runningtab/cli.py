@@ -147,6 +147,8 @@ from runningtab.site import (
     site_config,
     store_books_credential,
 )
+from runningtab.suppliers import SupplierPlan, apply_suppliers, plan_suppliers, read_suppliers
+from runningtab.vendors import Vendors, VendorsError, load_vendors
 
 app = typer.Typer(help="Keep a company's books in ERPNext.", no_args_is_help=True)
 coa_app = typer.Typer(help="Chart of accounts.", no_args_is_help=True)
@@ -2360,3 +2362,101 @@ def vendors_install_dimension(ctx: typer.Context, target: TargetOption, yes: Yes
             "warning: the field cannot change on a submitted Journal Entry, "
             "so submitted entries cannot be backfilled by repost"
         )
+
+
+def _books_vendors(books: Books) -> Vendors:
+    """The books' vendor vocabulary; a command that needs one refuses, plainly, when there is none."""
+    try:
+        vendors = load_vendors(books.vendors_path)
+    except VendorsError as exc:
+        typer.echo(f"refused: {exc}")
+        raise typer.Exit(code=1) from exc
+    if vendors is None:
+        typer.echo(f"no vendors.toml in {books.directory}")
+        raise typer.Exit(code=1)
+    return vendors
+
+
+def _print_supplier_plan(plan: SupplierPlan) -> None:
+    typer.echo(f"create {len(plan.creates)}")
+    for vendor in plan.creates:
+        typer.echo(f"  + {vendor}")
+    typer.echo(f"present {len(plan.present)}")
+    if plan.extras:
+        typer.echo(f"not in vendors.toml, left alone: {len(plan.extras)}")
+        for name in plan.extras:
+            typer.echo(f"  ? {name}")
+    for refusal in plan.refusals:
+        typer.echo(f"  ! {refusal}")
+
+
+def _supplier_plan(client: Client, vendors: Vendors) -> SupplierPlan:
+    return plan_suppliers(vendors, read_suppliers(client))
+
+
+@vendors_app.command("plan")
+def vendors_plan(
+    ctx: typer.Context,
+    target: TargetOption,
+    require_empty: Annotated[
+        bool,
+        typer.Option(
+            "--require-empty",
+            help="Exit non-zero unless every vendor already has a Supplier. For CI, after an apply.",
+        ),
+    ] = False,
+) -> None:
+    """Show which vendors lack a Supplier. Writes nothing.
+
+    Runs as the reader, like `coa plan`, so it is safe on a merge request.
+    """
+    books = _books(ctx)
+    vendors = _books_vendors(books)
+    config = site_config(books.site, target, readonly=True)
+    typer.echo(f"site: {config.url}")
+    with Client(config) as client:
+        plan = _supplier_plan(client, vendors)
+    _print_supplier_plan(plan)
+    if not plan.is_applyable:
+        raise typer.Exit(code=1)
+    if not plan.is_empty:
+        if require_empty:
+            typer.echo("not every vendor has a Supplier")
+            raise typer.Exit(code=1)
+        return
+    typer.echo("every vendor has a Supplier")
+
+
+@vendors_app.command("apply")
+def vendors_apply(ctx: typer.Context, target: TargetOption, yes: YesOption = False) -> None:
+    """Create a Supplier for each vendor in vendors.toml that lacks one.
+
+    Only creates. A Supplier a person made is never renamed, disabled or
+    deleted. The plan is re-made after the prompt and refused if it changed
+    while the prompt sat open.
+    """
+    books = _books(ctx)
+    vendors = _books_vendors(books)
+    config = site_config(books.site, target)
+    typer.echo(f"site: {config.url}")
+    with Client(config) as client:
+        try:
+            plan = _supplier_plan(client, vendors)
+            _print_supplier_plan(plan)
+            if not plan.is_applyable:
+                typer.echo("refusing to apply: resolve the refusals above first")
+                raise typer.Exit(code=1)
+            if plan.is_empty:
+                typer.echo("every vendor has a Supplier")
+                return
+            _confirm(yes, f"create {len(plan.creates)} Supplier(s) on {config.url}?")
+            fresh = _supplier_plan(client, vendors)
+            if fresh != plan:
+                typer.echo("refusing to apply: the Suppliers changed since planning; re-run `vendors apply` to review")
+                _print_supplier_plan(fresh)
+                raise typer.Exit(code=1)
+            for vendor, name in apply_suppliers(client, plan):
+                typer.echo(f"  created {vendor} ({name})")
+        except FrappeError as exc:
+            typer.echo(f"refused: the site said no: {re.sub(r'<[^>]+>', '', exc.message)}")
+            raise typer.Exit(code=1) from exc
