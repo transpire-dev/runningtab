@@ -38,7 +38,8 @@ from runningtab.mercury.vouchers import (
     reference_number,
 )
 from runningtab.period.lock import LockState
-from tests.conftest import EXAMPLE_BOOKS, all_transactions, by_id, example_chart
+from runningtab.vendors import VendorSite
+from tests.conftest import EXAMPLE_BOOKS, all_transactions, by_id, example_chart, example_vendors
 from tests.test_mercury_posting import _Site
 
 SITE = SiteConfig(url="https://example.test", api_key="KEY", api_secret="SECRET", may_submit=True)  # noqa: S106
@@ -1324,3 +1325,86 @@ def test_the_chart_is_the_shipped_one_and_holds_only_postable_accounts(chart) ->
     numbers = {account.number for account in load_chart(EXAMPLE_BOOKS.chart_path)}
     assert "5215" in chart.postable
     assert "5100" in numbers and "5100" not in chart.postable  # a group; nothing posts to it
+
+
+# --- the vendor on both lines -------------------------------------------------
+
+BARE_LINE = {"account", "debit_in_account_currency", "credit_in_account_currency"}
+
+
+def with_vendor_site(
+    ctx: PostingContext, *, dimension_field: str | None = "vendor", suppliers: dict[str, str] | None = None
+) -> PostingContext:
+    """`ctx` as a run with a `vendors.toml` sees it; Microsoft has its Supplier unless `suppliers` says otherwise."""
+    vendor_site = VendorSite(
+        vendors=example_vendors(),
+        suppliers={"Microsoft": "Microsoft"} if suppliers is None else suppliers,
+        dimension_field=dimension_field,
+        people_present=frozenset(),
+        problems=(),
+    )
+    return dataclasses.replace(ctx, vendor_site=vendor_site)
+
+
+def test_a_coded_card_charge_carries_its_vendor_on_both_lines(posting_ctx) -> None:
+    ctx = with_vendor_site(posting_ctx)
+    doc = journal_entry(coded(EXPENSE_CODE, transaction_id=CARD_CHARGE), "5215", ctx)
+    assert [row["vendor"] for row in doc["accounts"]] == ["Microsoft", "Microsoft"]
+
+
+def test_an_unlisted_or_supplierless_vendor_leaves_both_lines_blank(posting_ctx) -> None:
+    unlisted = journal_entry(coded(EXPENSE_CODE), "5215", with_vendor_site(posting_ctx))
+    assert all("vendor" not in row for row in unlisted["accounts"])
+    supplierless = journal_entry(
+        coded(EXPENSE_CODE, transaction_id=CARD_CHARGE), "5215", with_vendor_site(posting_ctx, suppliers={})
+    )
+    assert all("vendor" not in row for row in supplierless["accounts"])
+
+
+def test_no_vendor_site_drafts_exactly_what_it_did(posting_ctx) -> None:
+    assert posting_ctx.vendor_site is None
+    doc = journal_entry(coded(EXPENSE_CODE, transaction_id=CARD_CHARGE), "5215", posting_ctx)
+    bank, expense = doc["accounts"]
+    assert set(bank) == BARE_LINE | {"bank_account"}
+    assert set(expense) == BARE_LINE
+
+
+def test_adding_a_name_updates_a_draft_of_ours(posting_ctx, ledger, site) -> None:
+    charge = coded(EXPENSE_CODE, transaction_id=CARD_CHARGE)
+    draft_vouchers([charge], posting_ctx, ledger, own_account_ids=OWN_ACCOUNTS)
+    name = next(n for (doctype, n) in site.documents if doctype == JOURNAL_ENTRY)
+    read_modified = site.documents[(JOURNAL_ENTRY, name)]["modified"]
+    site.requests.clear()
+    report = draft_vouchers([charge], with_vendor_site(posting_ctx), ledger, own_account_ids=OWN_ACCOUNTS)
+    assert len(report.updated) == 1
+    (put,) = bodies(site, "PUT")
+    assert [row["vendor"] for row in put["accounts"]] == ["Microsoft", "Microsoft"]
+    assert put["modified"] == read_modified
+
+
+def test_a_draft_a_person_edited_keeps_their_vendor(posting_ctx, ledger, site) -> None:
+    charge = coded(EXPENSE_CODE, transaction_id=CARD_CHARGE)
+    draft_vouchers([charge], posting_ctx, ledger, own_account_ids=OWN_ACCOUNTS)
+    name = next(n for (doctype, n) in site.documents if doctype == JOURNAL_ENTRY)
+    site.edit_as_a_person(JOURNAL_ENTRY, name, modified_by="pat@example.com")
+    site.requests.clear()
+    report = draft_vouchers([charge], with_vendor_site(posting_ctx), ledger, own_account_ids=OWN_ACCOUNTS)
+    assert (report.drafted, report.updated, report.attention) == ([], [], [])
+    assert bodies(site, "PUT") == []
+
+
+def test_a_disputed_charge_takes_the_vendor_like_any_expense(posting_ctx) -> None:
+    ctx = with_vendor_site(posting_ctx)
+    doc = journal_entry(coded(DISPUTED_CODE, transaction_id=CARD_CHARGE), "1144", ctx)
+    assert [row["vendor"] for row in doc["accounts"]] == ["Microsoft", "Microsoft"]
+
+
+@pytest.mark.parametrize("missing", ["dimension", "supplier"])
+def test_missing_setup_writes_no_vendor(posting_ctx, missing) -> None:
+    ctx = (
+        with_vendor_site(posting_ctx, dimension_field=None)
+        if missing == "dimension"
+        else with_vendor_site(posting_ctx, suppliers={})
+    )
+    doc = journal_entry(coded(EXPENSE_CODE, transaction_id=CARD_CHARGE), "5215", ctx)
+    assert all("vendor" not in row for row in doc["accounts"])

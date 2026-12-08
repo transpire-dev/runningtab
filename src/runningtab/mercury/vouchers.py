@@ -300,6 +300,11 @@ def _title(transaction: Transaction, code: str | None) -> str:
     return _REMARK_SEPARATOR.join(part for part in (transaction.counterparty_name, code) if part)
 
 
+def _vendor_field(ctx: PostingContext) -> str | None:
+    """The fieldname vendors are drafted into, or None when this run drafts no vendor."""
+    return ctx.vendor_site.dimension_field if ctx.vendor_site else None
+
+
 def _amount(value: Decimal) -> float:
     """A ledger amount as JSON. The one place `Decimal` becomes a float, after every decision is made."""
     return float(value)
@@ -337,6 +342,12 @@ def journal_entry(
 
     No party on either line: member identity is the equity account itself, and
     ERPNext rejects a Shareholder party on an equity line.
+
+    The vendor's Supplier name goes in the site's vendor dimension field on
+    both lines, so filtering the ledger by vendor shows the whole entry. A
+    blank is correct, and writes no key at all, for a vendor not listed, one
+    with no Supplier, or a site without the dimension. A card refund from a
+    listed vendor is vendor spend too, so there is no sign check.
     """
     label = code if code is not None else transaction.gl_code
     remark_code = f"{label} as {copied_from}" if label and copied_from else label
@@ -358,6 +369,12 @@ def journal_entry(
         "debit_in_account_currency": _amount(magnitude) if outflow else 0,
         "credit_in_account_currency": 0 if outflow else _amount(magnitude),
     }
+    vendor_site = ctx.vendor_site
+    if vendor_site is not None and vendor_site.dimension_field is not None:
+        supplier = vendor_site.supplier_for(transaction)
+        if supplier is not None:
+            bank_line[vendor_site.dimension_field] = supplier
+            coded_line[vendor_site.dimension_field] = supplier
     return {
         "voucher_type": VOUCHER_TYPE,
         "company": ctx.company,
@@ -421,19 +438,24 @@ def _text(value: Any) -> str:
     return "" if value is None else str(value)
 
 
-def _rows(doc: dict[str, Any]) -> list[tuple[str, Decimal, Decimal]]:
-    """A voucher's lines as (account, debit, credit), exactly, for comparison."""
+def _rows(doc: dict[str, Any], vendor_field: str | None = None) -> list[tuple[Any, ...]]:
+    """A voucher's lines as (account, debit, credit[, vendor]), exactly, for comparison.
+
+    With `vendor_field` the line's vendor is a fourth element, so a draft made
+    before a vendor was listed differs from the one the run now wants.
+    """
     return [
         (
             _text(row.get("account")),
             Decimal(_text(row.get("debit_in_account_currency") or 0)),
             Decimal(_text(row.get("credit_in_account_currency") or 0)),
+            *((_text(row.get(vendor_field)),) if vendor_field is not None else ()),
         )
         for row in doc.get("accounts") or ()
     ]
 
 
-def differences(current: dict[str, Any], doc: dict[str, Any]) -> list[str]:
+def differences(current: dict[str, Any], doc: dict[str, Any], *, vendor_field: str | None = None) -> list[str]:
     """Which fields of a draft the run would now write differently.
 
     Read back whole rather than by field list: a recoded GL code changes an
@@ -441,7 +463,7 @@ def differences(current: dict[str, Any], doc: dict[str, Any]) -> list[str]:
     of those live in the child table.
     """
     changed = [field for field in _SCALARS if _text(current.get(field)) != _text(doc[field])]
-    if _rows(current) != _rows(doc):
+    if _rows(current, vendor_field) != _rows(doc, vendor_field):
         changed.append("accounts")
     return changed
 
@@ -454,6 +476,7 @@ def plan_voucher(
     bot_user: str,
     *,
     other_halves: Iterable[str] = (),
+    vendor_field: str | None = None,
 ) -> tuple[Outcome, str]:
     """Decide what to do with one transaction's voucher, writing nothing.
 
@@ -495,7 +518,7 @@ def plan_voucher(
         return Outcome.TAKEN_OVER, name
     if (theirs := _theirs(current, bot_user)) is not None:
         return theirs, name
-    if not differences(current, doc):
+    if not differences(current, doc, vendor_field=vendor_field):
         return Outcome.UNCHANGED, name
     if any(_reconciled_now(ledger, half) for half in (transaction.id, *other_halves)):
         return Outcome.UNNEEDED, name
@@ -552,9 +575,12 @@ def _record(
     bot_user: str,
     dry_run: bool,
     other_halves: Iterable[str] = (),
+    vendor_field: str | None = None,
 ) -> None:
     """Carry out the plan for one transaction, or say what it would have been."""
-    outcome, name = plan_voucher(ledger, lookups, transaction, doc, bot_user, other_halves=other_halves)
+    outcome, name = plan_voucher(
+        ledger, lookups, transaction, doc, bot_user, other_halves=other_halves, vendor_field=vendor_field
+    )
     if outcome is Outcome.UNNEEDED:
         report.unneeded.append(Unneeded(transaction.id, str(name), "its Bank Transaction is reconciled"))
         return
@@ -706,7 +732,16 @@ def _draft_from_history(
     except PostingError as exc:
         report.attention.append((transaction.id, str(exc)))
         return
-    _record(ledger, lookups, transaction, doc, report, bot_user=ctx.bot_user, dry_run=dry_run)
+    _record(
+        ledger,
+        lookups,
+        transaction,
+        doc,
+        report,
+        bot_user=ctx.bot_user,
+        dry_run=dry_run,
+        vendor_field=_vendor_field(ctx),
+    )
 
 
 # How far apart the two halves of one transfer may be dated. They settle the
@@ -1046,7 +1081,16 @@ def draft_vouchers(
         except PostingError as exc:
             report.attention.append((transaction.id, str(exc)))
             continue
-        _record(ledger, lookups, transaction, doc, report, bot_user=ctx.bot_user, dry_run=dry_run)
+        _record(
+            ledger,
+            lookups,
+            transaction,
+            doc,
+            report,
+            bot_user=ctx.bot_user,
+            dry_run=dry_run,
+            vendor_field=_vendor_field(ctx),
+        )
     _draft_transfers(ledger, lookups, transactions, ctx, report, own_account_ids=own_account_ids, dry_run=dry_run)
     if drifted:
         report.attention.append((
