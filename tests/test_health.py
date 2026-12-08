@@ -795,6 +795,30 @@ def test_a_needs_person_entry_over_an_unlisted_name_is_not_counted_twice():
     assert not any("JE-2" in line for line in check.detail)
 
 
+def test_a_missing_person_does_not_hide_the_entrys_own_problem():
+    # The reimbursement names a listed merchant; only its person is missing,
+    # and that is the bank line's party, not the entry's vendor problem.
+    repaid = dataclasses.replace(
+        voucher_rows()["txn_card_ai"],
+        kind="expenseReimbursement",
+        external_memo="Reimbursement for expense at JetBrains s.r.o.",
+        counterparty_id="cp_member_unknown",
+        counterparty_name="Member Two",
+    )
+    verdict = entry_verdict(
+        "JE-2",
+        group=EntryGroup.NEEDS_PERSON,
+        transaction_ids=(repaid.id,),
+        reason="its transactions name different vendors",
+    )
+
+    check = untagged_spend(vendor_ledgers(repaid), vendor_site(), [verdict], VENDORS_NOW)
+
+    assert check.summary == "2 items, none older than 14 days"
+    assert any("person not in [people]: Member Two" in line for line in check.detail)
+    assert any("JE-2 needs a person: its transactions name different vendors" in line for line in check.detail)
+
+
 def test_items_older_than_the_limit_fail():
     # txn_card_saas posted 2026-08-10; the clock is 2026-08-30, so it is 20 days old.
     now = dt.datetime(2026, 8, 30, tzinfo=dt.UTC)
