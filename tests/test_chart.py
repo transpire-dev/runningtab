@@ -8,6 +8,7 @@ from icedcoffee_sync.erpnext.accounts import ACCOUNT_TYPES, ROOT_TYPES
 
 from runningtab.chart import (
     NO_BANK_LINE_TAG,
+    PENDING_RESOLUTION_TAG,
     REQUIRED_DEFAULT_FIELDS,
     SUSPENSE_ACCOUNT_NUMBER,
     ChartError,
@@ -15,6 +16,7 @@ from runningtab.chart import (
     load_chart_document,
     load_chart_entries,
     load_defaults,
+    pending_resolution_account,
     suspense_account,
 )
 from tests.conftest import EXAMPLE_BOOKS
@@ -403,13 +405,17 @@ def test_load_defaults_returns_strings(tmp_path) -> None:
 # --- the suspense account -------------------------------------------------
 
 
-def _chart_with(tmp_path, expenses: str):
-    """A minimal chart with all five roots, valid defaults, and a chosen expense subtree."""
+def _chart_with(tmp_path, expenses: str, assets: str = ""):
+    """A minimal chart with all five roots, valid defaults, and a chosen expense subtree.
+
+    `assets` is extra lines under the Assets root, after the bank account.
+    """
     defaults = "".join(f"{field} = 2\n" for field in sorted(REQUIRED_DEFAULT_FIELDS))
     return _write(
         tmp_path,
         "1 Assets                                                       [root: Asset]\n"
         "  2 Bank                                                       [Bank]\n"
+        f"{assets}"
         "3 Liabilities                                                  [root: Liability]\n"
         "4 Income                                                       [root: Income]\n"
         "5 Expenses                                                     [root: Expense]\n"
@@ -520,3 +526,89 @@ def test_the_real_chart_tags_the_five_adjustment_only_accounts() -> None:
     tagged = {entry.account.number for entry in load_chart_entries(EXAMPLE_BOOKS.chart_path) if entry.no_bank_line}
 
     assert tagged == {"5203", "5217", "5218", "5220", "5221"}
+
+
+# --- the pending-resolution tag -------------------------------------------
+
+
+def _suspense_only() -> str:
+    return f"  {SUSPENSE_ACCOUNT_NUMBER} Suspense\n"
+
+
+def test_the_pending_resolution_tag_is_carried_on_the_entry(tmp_path) -> None:
+    path = _chart_with(tmp_path, _suspense_only(), assets=f"  1143 Disputed [{PENDING_RESOLUTION_TAG}]\n")
+    entries = load_chart_entries(path)
+    by_number = {entry.account.number: entry for entry in entries}
+
+    assert by_number["1143"].pending_resolution
+    assert not by_number[SUSPENSE_ACCOUNT_NUMBER].pending_resolution
+    account = pending_resolution_account(entries)
+    assert account is not None
+    assert account.number == "1143"
+
+
+def test_a_chart_with_no_pending_resolution_account_has_none(tmp_path) -> None:
+    entries = load_chart_entries(_chart_with(tmp_path, _suspense_only()))
+
+    assert pending_resolution_account(entries) is None
+
+
+def test_the_pending_resolution_tag_shares_a_block_with_an_account_type(tmp_path) -> None:
+    path = _chart_with(tmp_path, _suspense_only(), assets=f"  1143 Disputed [Receivable, {PENDING_RESOLUTION_TAG}]\n")
+    (entry,) = [e for e in load_chart_entries(path) if e.account.number == "1143"]
+
+    assert entry.pending_resolution
+    assert entry.account.account_type == "Receivable"
+
+
+def test_two_pending_resolution_accounts_are_refused(tmp_path) -> None:
+    path = _chart_with(
+        tmp_path,
+        _suspense_only(),
+        assets=f"  1143 Disputed [{PENDING_RESOLUTION_TAG}]\n  1144 Also Disputed [{PENDING_RESOLUTION_TAG}]\n",
+    )
+
+    with pytest.raises(ChartError, match=f"more than one account tagged '{PENDING_RESOLUTION_TAG}'"):
+        load_chart(path)
+
+
+def test_a_pending_resolution_group_is_refused(tmp_path) -> None:
+    path = _chart_with(
+        tmp_path,
+        _suspense_only(),
+        assets=f"  1143 Disputed [{PENDING_RESOLUTION_TAG}]\n    1144 Child\n",
+    )
+
+    with pytest.raises(ChartError, match="is a group and cannot be posted to"):
+        load_chart(path)
+
+
+def test_pending_resolution_beside_no_bank_line_is_refused(tmp_path) -> None:
+    path = _chart_with(
+        tmp_path,
+        _suspense_only(),
+        assets=f"  1143 Disputed [{PENDING_RESOLUTION_TAG}, {NO_BANK_LINE_TAG}]\n",
+    )
+
+    with pytest.raises(ChartError, match=f"'{PENDING_RESOLUTION_TAG}' and '{NO_BANK_LINE_TAG}'"):
+        load_chart(path)
+
+
+def test_the_pending_resolution_tag_twice_on_a_line_is_refused(tmp_path) -> None:
+    path = _chart_with(
+        tmp_path,
+        _suspense_only(),
+        assets=f"  1143 Disputed [{PENDING_RESOLUTION_TAG}, {PENDING_RESOLUTION_TAG}]\n",
+    )
+
+    with pytest.raises(ChartError, match=f"more than one '{PENDING_RESOLUTION_TAG}' tag"):
+        load_chart(path)
+
+
+def test_the_real_chart_tags_one_pending_resolution_account() -> None:
+    account = pending_resolution_account(load_chart_entries(EXAMPLE_BOOKS.chart_path))
+
+    assert account is not None
+    assert account.number == "1144"
+    assert account.root_type == "Asset"
+    assert not account.is_group

@@ -57,7 +57,7 @@ Accounts with children become groups; accounts without children are postable. Ac
 
 Each root requires a `root:` tag. The chart must have exactly one root for each of `Asset`, `Liability`, `Equity`, `Income`, and `Expense`. Children inherit their root type.
 
-An ERPNext account-type tag, such as `Bank` or `Receivable`, sets the account type. Unknown types are refused. `no-bank-line` omits an account from Mercury category selection for period-end or adjustment journals. Each tag block permits one root tag, one account-type tag, and one `no-bank-line` tag.
+An ERPNext account-type tag, such as `Bank` or `Receivable`, sets the account type. Unknown types are refused. `no-bank-line` omits an account from Mercury category selection for period-end or adjustment journals. `pending-resolution` marks the one account that holds charges the company is contesting; a chart has at most one, it must be postable, and it cannot also be `no-bank-line`. Each tag block permits one root tag, one account-type tag, and one each of `no-bank-line` and `pending-resolution`.
 
 Lines beginning with `>` add notes to the preceding account. Consecutive note lines join with spaces and supply the chart document’s “What goes here” column. Use bold text and code spans for formatting. Blank lines and lines beginning with `#` are ignored.
 

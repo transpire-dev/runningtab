@@ -231,6 +231,7 @@ detail = "Other Current Liabilities"
 "1121" = ["Bank", "Cash on hand"]                             # Petty Cash
 "1141" = ["Other Current Assets", "Prepaid Expenses"]         # Prepaid Expenses
 "1143" = ["Other Current Assets", "Employee Cash Advances"]   # Employee Advances
+"1144" = ["Other Current Assets", "Other Current Assets"]     # Disputed Charges (pending resolution)
 "1210" = ["Fixed Assets", "Fixed Assets Computers"]           # Computers & Equipment
 "1220" = ["Fixed Assets", "Vehicles"]                         # Vehicles
 "1230" = ["Fixed Assets", "Accumulated Depreciation"]         # Accumulated Depreciation
