@@ -102,6 +102,7 @@ def submit(
         site.documents[(GL_ENTRY, f"GL-{name}-{index}")] = {
             "voucher_type": JOURNAL_ENTRY,
             "voucher_no": name,
+            "company": doc["company"],
             "is_cancelled": 0,
             "account": line["account"],
             "debit": line["debit_in_account_currency"],
@@ -110,27 +111,37 @@ def submit(
         }
 
 
-def reconcile(site: _Site, name: str, transaction_id: str | None, entry: str) -> None:
+def reconcile(
+    site: _Site, name: str, transaction_id: str | None, entry: str, *, status: str = "Reconciled", docstatus: int = 1
+) -> None:
     """A Bank Transaction a person matched to `entry` in the Bank Reconciliation Tool.
 
     With `transaction_id` None it is a bank line the sync never posted: a hand
-    import or a statement upload.
+    import or a statement upload. ERPNext calls a bank line `Reconciled` only
+    once it is fully allocated; a partly allocated one is `Unreconciled`.
     """
     site.documents[("Bank Transaction", name)] = {
-        "docstatus": 1,
-        "status": "Reconciled",
+        "docstatus": docstatus,
+        "status": status,
         TRANSACTION_ID_FIELD: transaction_id,
         "payment_entries": [{"payment_document": JOURNAL_ENTRY, "payment_entry": entry}],
     }
 
 
-def classify(ledger, site_: VendorSite | None = None, lock: LockState = OPEN, transactions=None) -> list[EntryVerdict]:
+# The company `posting_ctx` drafts for; every entry `submit` stores is its.
+COMPANY = "Transpire"
+
+
+def classify(
+    ledger, site_: VendorSite | None = None, lock: LockState = OPEN, transactions=None, company: str = COMPANY
+) -> list[EntryVerdict]:
     return classify_entries(
         ledger,
         list(rows().values()) if transactions is None else transactions,
         vendor_site() if site_ is None else site_,
         lock,
         own_account_ids=OWN,
+        company=company,
     )
 
 
@@ -425,6 +436,64 @@ def test_an_entry_reached_only_by_a_bank_line_the_sync_never_posted_needs_a_pers
     assert (verdict.group, verdict.reason) == (EntryGroup.NEEDS_PERSON, "bank line BT-HAND has no Mercury transaction")
 
 
+# A bank line ERPNext has partly allocated is submitted but not `Reconciled`,
+# and it pays the entry it is allocated to all the same.
+
+
+def test_an_entry_also_paid_by_a_partly_allocated_bank_line_without_an_id_needs_a_person(
+    posting_ctx, ledger, site
+) -> None:
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
+    reconcile(site, "BT-HAND", None, "JE-1", status="Unreconciled")
+    verdict = only(classify(ledger))
+    assert (verdict.group, verdict.reason) == (EntryGroup.NEEDS_PERSON, "bank line BT-HAND has no Mercury transaction")
+
+
+def test_an_entry_also_paid_by_a_partly_allocated_bank_line_of_another_vendor_needs_a_person(
+    posting_ctx, ledger, site
+) -> None:
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
+    reconcile(site, "BT-1", "txn_card_ai", "JE-1", status="Unreconciled")
+    both = vendor_site(suppliers={"Microsoft": "Microsoft", "JetBrains": "JetBrains"})
+    verdict = only(classify(ledger, both))
+    assert (verdict.group, verdict.reason) == (EntryGroup.NEEDS_PERSON, "its transactions name different vendors")
+
+
+def test_a_cancelled_bank_line_pays_no_entry(posting_ctx, ledger, site) -> None:
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
+    reconcile(site, "BT-HAND", None, "JE-1", status="Cancelled", docstatus=2)
+    verdict = only(classify(ledger))
+    assert (verdict.group, verdict.state, verdict.supplier) == (EntryGroup.VENDOR, EntryState.SET, "Microsoft")
+
+
+# --- one company at a time --------------------------------------------------------
+
+
+def test_another_companys_entry_gets_no_verdict_and_is_never_written(posting_ctx, ledger, site) -> None:
+    # Two companies, the other one closed: its entry must not be judged
+    # against this company's open books, nor written under this company's lock.
+    lock_company(site)
+    site.documents[("Company", "Other Co")] = {
+        "accounts_frozen_till_date": "2026-12-31",
+        "role_allowed_for_frozen_entries": None,
+    }
+    other = dataclasses.replace(posting_ctx, company="Other Co")
+    submit(site, "JE-OURS", rows()["txn_card_saas"], "5204", posting_ctx)
+    submit(site, "JE-THEIRS", rows()["txn_card_ai"], "5204", other)
+    both = vendor_site(suppliers={"Microsoft": "Microsoft", "JetBrains": "JetBrains"})
+
+    assert [verdict.journal_entry for verdict in classify(ledger, both)] == ["JE-OURS"]
+
+    # A verdict made for the other company, applied as this one, is refused.
+    theirs = only(classify(ledger, both, company="Other Co"))
+    assert theirs.state == EntryState.SET
+    site.requests.clear()
+    (write,) = apply(ledger, [theirs])
+    assert write.result == "belongs to another company; left"
+    assert write.ledger_before == ()
+    assert puts(site) == []
+
+
 # --- every entry, once --------------------------------------------------------
 
 
@@ -515,6 +584,32 @@ def test_an_entry_keeps_its_own_modified_and_its_lines_keep_their_names(posting_
     assert verdict.journal_entry == "JE-1"
     assert verdict.modified == "JE-1-modified"
     assert [(name, vendor) for name, _, vendor in verdict.lines] == [("JE-1-line-0", "Microsoft"), ("JE-1-line-1", "")]
+    # `modified` comes from the plain read only: in a joined read a child
+    # row's own `modified` could stand in for the entry's.
+    joined = [fields for _, fields in list_reads(site) if any("." in field for field in fields)]
+    assert joined
+    assert not any("modified" in field for fields in joined for field in fields)
+
+
+def test_a_line_a_shifted_page_sends_twice_is_one_line(posting_ctx, site) -> None:
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        response = site.handler(request)
+        fields = request.url.params.get("fields", "")
+        if (
+            request.method == "GET"
+            and request.url.path.replace("%20", " ").endswith("/Journal Entry")
+            and "accounts." in fields
+        ):
+            body = response.json()
+            body["data"] = [body["data"][0], *body["data"]]
+            return httpx2.Response(200, json=body)
+        return response
+
+    with Client(SITE, transport=httpx2.MockTransport(handler)) as client:
+        verdict = only(classify(client))
+    assert [name for name, _, _ in verdict.lines] == ["JE-1-line-0", "JE-1-line-1"]
 
 
 def test_lines_come_back_in_the_entrys_own_order_whatever_order_the_site_sends_them(posting_ctx, ledger, site) -> None:
@@ -627,8 +722,6 @@ def test_each_repost_precondition_is_its_own_refusal(ledger, site, setup: dict, 
 
 
 # --- writing the vendor --------------------------------------------------------
-
-COMPANY = "Example Co"
 
 
 def lock_company(site: _Site, closed_through: dt.date | None = None) -> None:
@@ -1036,7 +1129,7 @@ def test_a_transport_error_on_the_write_and_on_the_reread_stops_the_run(posting_
     assert [r.url.path.split("/")[-1] for r in puts(site)] == ["JE-1"]
 
 
-@pytest.mark.parametrize("failing", ["/Company/Example Co", "/GL Entry"])
+@pytest.mark.parametrize("failing", ["/Company/Transpire", "/GL Entry"])
 def test_a_transport_error_before_the_write_is_not_written(posting_ctx, site, failing: str) -> None:
     # The lock read, or the snapshot read: nothing was sent, so nothing can land.
     lock_company(site)

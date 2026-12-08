@@ -1096,6 +1096,7 @@ def _untagged_check(
                 site,
                 read_lock(client, resolved),
                 own_account_ids=[ledger.account_id for ledger in bank],
+                company=resolved,
             )
     return health.untagged_spend(bank, site, verdicts, now)
 
@@ -2837,7 +2838,7 @@ def _entry_plan(
             transactions, _, account_ids = read_everything(mercury)
         site = read_vendor_site(client, vendors, own_account_ids=account_ids, target=target)
         lock = read_lock(client, resolved)
-        verdicts = classify_entries(client, transactions, site, lock, own_account_ids=account_ids)
+        verdicts = classify_entries(client, transactions, site, lock, own_account_ids=account_ids, company=resolved)
     except coa.NoSoleCompanyError as exc:
         raise typer.BadParameter(str(exc)) from exc
     except (FrappeError, httpx2.TransportError) as exc:

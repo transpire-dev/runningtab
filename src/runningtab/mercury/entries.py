@@ -20,13 +20,16 @@ entry's vendor is changed it reposts those rows in a background job. That job
 can fail, leaving the lines saying one thing and the ledger another, which is
 what `EntryState.HALF` reports.
 
-Requests, however many entries and reconciled Bank Transactions there are, and
-no `get` at all: five paged list reads. Two read the submitted entries -- one
-for which exist, one asking for their lines as child-table fields -- two read
-the reconciled Bank Transactions the same way, for which exist and for their
-payment rows, and one reads every live Journal Entry GL row. With no vendor
-dimension on the site there is no field to read, and the GL read is skipped,
-leaving four.
+Requests, however many entries and submitted Bank Transactions there are, and
+no `get` at all: five paged list reads. Two read the company's submitted
+entries -- one for which exist, one asking for their lines as child-table
+fields -- two read the submitted Bank Transactions the same way, for which
+exist and for their payment rows, and one reads the company's live Journal
+Entry GL rows. With no vendor dimension on the site there is no field to read,
+and the GL read is skipped, leaving four.
+
+One company at a time: an entry is judged against its own company's Books
+Closed Through, so another company's entries get no verdict from a run.
 """
 
 from __future__ import annotations
@@ -54,7 +57,6 @@ from runningtab.mercury.posting import (
     Ledger,
     plain_message,
 )
-from runningtab.mercury.vouchers import RECONCILED
 from runningtab.period.lock import LockState, read_lock
 from runningtab.vendors import Gap, VendorSite, expects_vendor, unlisted
 
@@ -67,6 +69,7 @@ NOT_SPEND = "not a card charge or reimbursement"
 WRITTEN = "written"
 CHANGED = "changed since it was read; left"
 CLOSED_SINCE = "closed since it was planned; left"
+OTHER_COMPANY = "belongs to another company; left"
 NOT_WRITTEN = "not written"
 NOT_WRITTEN_WHEN_READ = "not written when read back"
 DID_NOT_LAND = "the write did not land"
@@ -159,22 +162,28 @@ def classify_entries(
     lock: LockState,
     *,
     own_account_ids: Iterable[str],
+    company: str,
 ) -> list[EntryVerdict]:
-    """One verdict per submitted Journal Entry on the site, sorted by posting date and then name."""
+    """One verdict per submitted Journal Entry of `company`, sorted by posting date and then name.
+
+    `lock` is that company's Books Closed Through; another company's entries
+    are not read, so none is judged against a lock that is not its own.
+    """
     own = set(own_account_ids)
     known = {transaction.id: transaction for transaction in transactions}
     field = site.dimension_field
+    submitted = [["docstatus", "=", 1], ["company", "=", company]]
     entries = list(
         ledger.iter_all(
             JOURNAL_ENTRY,
             fields=["name", "posting_date", "modified", TRANSACTION_ID_FIELD],
-            filters=[["docstatus", "=", 1]],
+            filters=submitted,
             order_by=PAGE_ORDER,
         )
     )
-    lines_of = _entry_lines(ledger, field)
+    lines_of = _entry_lines(ledger, field, submitted)
     reached, untraceable = _reached_by_bank_lines(ledger)
-    ledger_rows = _live_ledger_rows(ledger, field) if field is not None else {}
+    ledger_rows = _live_ledger_rows(ledger, field, company) if field is not None else {}
     verdicts = []
     for entry in entries:
         name = str(entry["name"])
@@ -207,8 +216,10 @@ def _row(row: dict[str, Any], field: str | None) -> tuple[str, str, str]:
     return str(row.get("name") or ""), str(row.get("account") or ""), vendor
 
 
-def _entry_lines(ledger: Ledger, field: str | None) -> dict[str, tuple[tuple[str, str, str], ...]]:
-    """Entry name -> its lines in the entry's own order, from one paged read of every submitted entry's lines.
+def _entry_lines(
+    ledger: Ledger, field: str | None, filters: list[list[Any]]
+) -> dict[str, tuple[tuple[str, str, str], ...]]:
+    """Entry name -> its lines in the entry's own order, from one paged read of the submitted entries' lines.
 
     A field list can name a child table's fields (`accounts.account`), and the
     site answers with one row per line. Whether an entry with no lines comes
@@ -216,32 +227,39 @@ def _entry_lines(ledger: Ledger, field: str | None) -> dict[str, tuple[tuple[str
     about which entries exist -- the caller's own read of them does -- and
     skips a row with no line. The entry's `name` and each line's are both
     `name`, so they are aliased apart: unaliased, the line's would replace the
-    entry's. A line's `idx` is its position in the entry.
+    entry's. A line's `idx` is its position in the entry. Lines are kept by
+    their own name, so a row a shifted page sends twice is one line.
     """
     fields = ["name as entry", "accounts.name as line", "accounts.account", "accounts.idx as position"]
     if field is not None:
         fields.append(f"accounts.{field} as vendor")
-    found: dict[str, list[tuple[int, tuple[str, str, str]]]] = {}
+    found: dict[str, dict[str, tuple[int, tuple[str, str, str]]]] = {}
     for row in ledger.iter_all(
-        JOURNAL_ENTRY, fields=fields, filters=[["docstatus", "=", 1]], order_by=f"{PAGE_ORDER}, accounts.idx asc"
+        JOURNAL_ENTRY, fields=fields, filters=filters, order_by=f"{PAGE_ORDER}, accounts.idx asc"
     ):
         if not row.get("line"):
             continue
         line = (str(row["line"]), str(row.get("account") or ""), str(row.get("vendor") or ""))
-        found.setdefault(str(row["entry"]), []).append((int(row.get("position") or 0), line))
-    return {entry: tuple(line for _, line in sorted(lines, key=lambda pair: pair[0])) for entry, lines in found.items()}
+        found.setdefault(str(row["entry"]), {})[line[0]] = (int(row.get("position") or 0), line)
+    return {
+        entry: tuple(line for _, line in sorted(lines.values(), key=lambda pair: pair[0]))
+        for entry, lines in found.items()
+    }
 
 
 def _reached_by_bank_lines(ledger: Ledger) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
-    """For each entry, the Mercury ids of the reconciled Bank Transactions matched to it, and the ones without an id.
+    """For each entry, the Mercury ids of the bank lines allocated to it, and the bank lines without an id.
 
     The match lives in a Bank Transaction's `payment_entries` child table.
-    One paged read says which reconciled bank lines exist and another, asking
+    One paged read says which submitted bank lines exist and another, asking
     for the child table's fields, gives their payment rows; a bank line with
-    no payment rows reaches no entry. A row with no Mercury id did not come
-    from the sync -- a hand import, a statement upload -- so the money it moved
-    is unknown, and an entry it is matched to cannot be traced whatever else
-    reaches it.
+    no payment rows reaches no entry. Every submitted bank line is read,
+    whatever its status: ERPNext calls one Reconciled only once it is fully
+    allocated, and a partly allocated one pays an entry just the same. A
+    cancelled one pays nothing and stays out. A row with no Mercury id did
+    not come from the sync -- a hand import, a statement upload -- so the
+    money it moved is unknown, and an entry it is matched to cannot be traced
+    whatever else reaches it.
     """
     reached: dict[str, list[str]] = {}
     untraceable: dict[str, list[str]] = {}
@@ -249,14 +267,14 @@ def _reached_by_bank_lines(ledger: Ledger) -> tuple[dict[str, list[str]], dict[s
     for payment in ledger.iter_all(
         BANK_TRANSACTION,
         fields=["name", "payment_entries.payment_document", "payment_entries.payment_entry"],
-        filters=[["status", "=", RECONCILED]],
+        filters=[["docstatus", "=", 1]],
         order_by=f"{PAGE_ORDER}, payment_entries.idx asc",
     ):
         payments.setdefault(str(payment["name"]), []).append(payment)
     for row in ledger.iter_all(
         BANK_TRANSACTION,
         fields=["name", TRANSACTION_ID_FIELD],
-        filters=[["status", "=", RECONCILED]],
+        filters=[["docstatus", "=", 1]],
         order_by=PAGE_ORDER,
     ):
         bank_line = str(row["name"])
@@ -272,13 +290,13 @@ def _reached_by_bank_lines(ledger: Ledger) -> tuple[dict[str, list[str]], dict[s
     return reached, untraceable
 
 
-def _live_ledger_rows(ledger: Ledger, field: str) -> dict[str, list[tuple[str, str, str]]]:
-    """Entry name -> its live GL rows, from one paged read of every Journal Entry's."""
+def _live_ledger_rows(ledger: Ledger, field: str, company: str) -> dict[str, list[tuple[str, str, str]]]:
+    """Entry name -> its live GL rows, from one paged read of every Journal Entry's of `company`."""
     rows: dict[str, list[tuple[str, str, str]]] = {}
     for row in ledger.iter_all(
         GL_ENTRY,
         fields=["name", "account", "voucher_no", field],
-        filters=[["voucher_type", "=", JOURNAL_ENTRY], ["is_cancelled", "=", 0]],
+        filters=[["voucher_type", "=", JOURNAL_ENTRY], ["is_cancelled", "=", 0], ["company", "=", company]],
         order_by=PAGE_ORDER,
     ):
         rows.setdefault(str(row.get("voucher_no") or ""), []).append(_row(row, field))
@@ -447,10 +465,14 @@ def apply_entry_vendors(
 
 
 def _write_vendor(admin: Ledger, verdict: EntryVerdict, field: str, company: str) -> EntryWrite:
+    doc = admin.get(JOURNAL_ENTRY, verdict.journal_entry)
+    # Before the lock: `company`'s Books Closed Through says nothing about
+    # another company's entry.
+    if str(doc.get("company") or "") != company:
+        return EntryWrite(verdict, OTHER_COMPANY, ())
     lock = read_lock(admin, company)
     if lock.closed_through is not None and verdict.posting_date <= lock.closed_through:
         return EntryWrite(verdict, CLOSED_SINCE, ())
-    doc = admin.get(JOURNAL_ENTRY, verdict.journal_entry)
     if int(doc.get("docstatus") or 0) != 1 or str(doc.get("modified") or "") != verdict.modified:
         return EntryWrite(verdict, CHANGED, ())
     before = tuple(
