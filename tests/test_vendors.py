@@ -14,6 +14,7 @@ from runningtab.vendors import (
     Party,
     Unlisted,
     VendorsError,
+    expects_vendor,
     load_vendors,
     memo_merchant,
     parse_vendors,
@@ -38,12 +39,12 @@ def reimbursement(memo: str | None, **fields):
 
 
 def test_a_card_row_resolves_by_its_counterparty_id():
-    assert example_vendors().vendor_for(rows()["txn_card_saas"]) == "Microsoft"
+    assert example_vendors().vendor_for(rows()["txn_card_saas"], own_account_ids=OWN) == "Microsoft"
 
 
 def test_a_reimbursement_resolves_by_its_memo_whatever_its_case_and_spacing():
     row = reimbursement("Reimbursement for expense at  jetbrains S.R.O.")
-    assert example_vendors().vendor_for(row) == "JetBrains"
+    assert example_vendors().vendor_for(row, own_account_ids=OWN) == "JetBrains"
 
 
 def test_a_reimbursement_names_its_person():
@@ -141,3 +142,56 @@ def test_a_card_refund_from_an_unlisted_vendor_is_a_gap_but_a_positive_reimburse
     vendors = parse_vendors("", source="vendors.toml")
     found = unlisted([refund, repaid], vendors, NOW, own_account_ids=OWN)
     assert [(item.gap, item.transaction_ids) for item in found] == [(Gap.CARD_NAME, ("txn_refund",))]
+
+
+# --- which vendor a row carries, and which rows are expected to carry one -------
+
+
+def wire(counterparty_id: str, amount: float = -500.0):
+    return dataclasses.replace(
+        rows()["txn_wire_payroll"], id="txn_wire", counterparty_id=counterparty_id, amount=amount
+    )
+
+
+def test_a_wire_or_ach_to_a_listed_counterparty_carries_its_vendor_and_so_does_a_refund():
+    vendors = example_vendors()
+    assert vendors.vendor_for(wire("cp_workspace"), own_account_ids=OWN) == "Microsoft"
+    assert vendors.vendor_for(wire("cp_workspace", amount=500.0), own_account_ids=OWN) == "Microsoft"
+    ach = dataclasses.replace(rows()["txn_ach_utilities"], counterparty_id="cp_jetbrains")
+    assert vendors.vendor_for(ach, own_account_ids=OWN) == "JetBrains"
+
+
+def test_an_unlisted_wire_carries_no_vendor_and_is_not_reported():
+    # It may be capital, a transfer or payroll: blank until the file lists it.
+    row = wire("cp_payroll_provider")
+    assert example_vendors().vendor_for(row, own_account_ids=OWN) is None
+    assert not expects_vendor(row, OWN)
+    assert unlisted([row], example_vendors(), NOW, own_account_ids=OWN) == []
+
+
+def test_a_reimbursement_paid_back_never_resolves_by_its_memo():
+    row = reimbursement("Reimbursement for expense at JetBrains s.r.o.", amount=200.0)
+    assert example_vendors().vendor_for(row, own_account_ids=OWN) is None
+    assert (
+        example_vendors().vendor_for(
+            reimbursement("Reimbursement for expense at JetBrains s.r.o."), own_account_ids=OWN
+        )
+        == "JetBrains"
+    )
+
+
+def test_a_movement_between_own_accounts_never_resolves_even_when_listed():
+    listing_own = parse_vendors('[vendors.Microsoft]\ncard = ["acct_chk_2"]', source="vendors.toml")
+    transfer = rows()["txn_transfer_out"]
+    assert transfer.counterparty_id == "acct_chk_2"
+    assert listing_own.vendor_for(transfer, own_account_ids=OWN) is None
+    assert listing_own.vendor_for(transfer, own_account_ids=()) == "Microsoft"
+
+
+def test_only_card_rows_and_reimbursements_paid_out_are_expected_to_carry_a_vendor():
+    expected = {
+        transaction_id for transaction_id, row in rows().items() if row.is_postable and expects_vendor(row, OWN)
+    }
+    assert expected == {"txn_card_saas", "txn_card_ai"}
+    assert expects_vendor(reimbursement("anything"), OWN)
+    assert not expects_vendor(reimbursement("anything", amount=200.0), OWN)

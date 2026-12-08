@@ -16,6 +16,7 @@ from runningtab.mercury.posting import TRANSACTION_ID_FIELD, bank_transaction_ro
 from runningtab.vendors import Party, VendorSite
 from tests.conftest import all_transactions, by_id, example_vendors
 from tests.test_mercury_posting import _Site
+from tests.test_mercury_vouchers import OWN_ACCOUNTS
 
 SITE = SiteConfig(url="https://example.test", api_key="KEY", api_secret="SECRET", may_submit=True)  # noqa: S106
 CARD_CHARGE = "txn_card_saas"
@@ -57,6 +58,7 @@ def vendor_site(*, people: frozenset[Party] = frozenset()) -> VendorSite:
         dimension_field=None,
         people_present=people,
         problems=(),
+        own_account_ids=frozenset(OWN_ACCOUNTS),
     )
 
 

@@ -56,7 +56,7 @@ from runningtab.mercury.posting import (
 )
 from runningtab.mercury.vouchers import RECONCILED
 from runningtab.period.lock import LockState, read_lock
-from runningtab.vendors import Gap, VendorSite, is_vendor_spend, unlisted
+from runningtab.vendors import Gap, VendorSite, expects_vendor, unlisted
 
 GL_ENTRY = "GL Entry"
 
@@ -303,29 +303,33 @@ def _group(
     if missing:
         return EntryGroup.NEEDS_PERSON, None, "; ".join(f"Mercury transaction {m} was not read" for m in missing)
     traced = [known[transaction_id] for transaction_id in ids]
-    spend = [transaction for transaction in traced if is_vendor_spend(transaction, own)]
-    if not spend:
+    vendor_of = {transaction.id: site.vendors.vendor_for(transaction, own_account_ids=own) for transaction in traced}
+    if not any(vendor_of.values()) and not any(expects_vendor(transaction, own) for transaction in traced):
         kinds = ", ".join(sorted({transaction.kind for transaction in traced}))
         return EntryGroup.ON_PURPOSE, None, f"{kinds}: {NOT_SPEND}"
-    # Every traced transaction has to give the Supplier, not only the spend:
-    # an entry that also carries a transfer would put the vendor on it too.
-    gaps = [_gap(transaction, site, own) for transaction in traced if site.supplier_for(transaction) is None]
+    # Every traced transaction has to give the Supplier, not only some: an
+    # entry that also carries a transfer would put the vendor on it too.
+    gaps = [
+        _gap(transaction, vendor_of[transaction.id], site, own)
+        for transaction in traced
+        if site.suppliers.get(vendor_of[transaction.id] or "") is None
+    ]
     if gaps:
         return EntryGroup.NEEDS_PERSON, None, "; ".join(gaps)
-    suppliers = {site.supplier_for(transaction) for transaction in traced}
+    suppliers = {site.suppliers[vendor] for vendor in vendor_of.values() if vendor is not None}
     if len(suppliers) > 1:
         return EntryGroup.NEEDS_PERSON, None, DIFFERENT_VENDORS
     supplier = suppliers.pop()
     return EntryGroup.VENDOR, supplier, f"{supplier} from {', '.join(ids)}"
 
 
-def _gap(transaction: Transaction, site: VendorSite, own: set[str]) -> str:
+def _gap(transaction: Transaction, vendor: str | None, site: VendorSite, own: set[str]) -> str:
     """Why a traced transaction gives no Supplier, in the words `vendors unlisted` uses."""
-    if not is_vendor_spend(transaction, own):
-        return f"{transaction.id} is {transaction.kind}: {NOT_SPEND}"
-    vendor = site.vendors.vendor_for(transaction)
     if vendor is not None:
         return f"vendors.toml names {vendor} but the site has no Supplier"
+    if not expects_vendor(transaction, own):
+        # Another movement in an entry with vendor spend in it.
+        return f"{transaction.id} is {transaction.kind}: {NOT_SPEND}"
     # `now` only ages the gap, which a reason does not show.
     found = unlisted([transaction], site.vendors, dt.datetime.now(dt.UTC), own_account_ids=own)
     names = [f"{item.gap}: {item.name}" for item in found if item.gap != Gap.PERSON]

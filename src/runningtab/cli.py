@@ -1080,7 +1080,13 @@ def _untagged_check(
     """
     vendors = _books_vendors_or_raise(books)
     with Client(site_config(books.site, target, readonly=True)) as client:
-        site = read_vendor_site(client, vendors, target=target, profile=Profile.READER)
+        site = read_vendor_site(
+            client,
+            vendors,
+            own_account_ids=[ledger.account_id for ledger in bank],
+            target=target,
+            profile=Profile.READER,
+        )
         verdicts: list[EntryVerdict] = []
         if site.dimension_field is not None:
             resolved = company or coa.sole_company(client)
@@ -2644,7 +2650,13 @@ def vendors_backfill_bank(
     config = site_config(books.site, target, readonly=not apply)
     typer.echo(f"site: {config.url}")
     with Client(config) as client:
-        site = read_vendor_site(client, vendors, target=target, profile=Profile.BOT if apply else Profile.READER)
+        site = read_vendor_site(
+            client,
+            vendors,
+            own_account_ids=account_ids,
+            target=target,
+            profile=Profile.BOT if apply else Profile.READER,
+        )
         changes = plan_bank_parties(transactions, bank_transaction_rows(client), site, own_account_ids=account_ids)
         for problem in site.problems:
             typer.echo(f"problem: {problem}")
@@ -2823,7 +2835,7 @@ def _entry_plan(
         resolved = company or coa.sole_company(client)
         with MercuryClient(mercury_config(books.site, MERCURY_FOR_TARGET[target])) as mercury:
             transactions, _, account_ids = read_everything(mercury)
-        site = read_vendor_site(client, vendors, target=target)
+        site = read_vendor_site(client, vendors, own_account_ids=account_ids, target=target)
         lock = read_lock(client, resolved)
         verdicts = classify_entries(client, transactions, site, lock, own_account_ids=account_ids)
     except coa.NoSoleCompanyError as exc:

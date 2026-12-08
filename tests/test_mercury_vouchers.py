@@ -1342,6 +1342,7 @@ def with_vendor_site(
         dimension_field=dimension_field,
         people_present=frozenset(),
         problems=(),
+        own_account_ids=frozenset(OWN_ACCOUNTS),
     )
     return dataclasses.replace(ctx, vendor_site=vendor_site)
 
@@ -1408,3 +1409,54 @@ def test_missing_setup_writes_no_vendor(posting_ctx, missing) -> None:
     )
     doc = journal_entry(coded(EXPENSE_CODE, transaction_id=CARD_CHARGE), "5215", ctx)
     assert all("vendor" not in row for row in doc["accounts"])
+
+
+def _drafted_vendors(transaction: Transaction, ctx: PostingContext) -> list[str | None]:
+    doc = journal_entry(transaction, "5215", ctx)
+    return [row.get("vendor") for row in doc["accounts"]]
+
+
+def _reimbursement(sign: int) -> Transaction:
+    """A reimbursement whose memo names JetBrains, paid out (sign -1) or paid back (+1)."""
+    return coded(
+        EXPENSE_CODE,
+        transaction_id="txn_card_ai",
+        kind="expenseReimbursement",
+        amount=sign * 200.0,
+        external_memo="Reimbursement for expense at JetBrains s.r.o.",
+        counterparty_id="cp_member_1",
+    )
+
+
+BOTH_SUPPLIERS = {"Microsoft": "Microsoft", "JetBrains": "JetBrains"}
+
+
+def test_a_wire_to_a_listed_counterparty_drafts_its_vendor_and_an_unlisted_one_none(posting_ctx) -> None:
+    ctx = with_vendor_site(posting_ctx)
+    listed = coded(EXPENSE_CODE, transaction_id="txn_wire_payroll", counterparty_id="cp_workspace")
+    assert _drafted_vendors(listed, ctx) == ["Microsoft", "Microsoft"]
+    assert _drafted_vendors(coded(EXPENSE_CODE, transaction_id="txn_wire_payroll"), ctx) == [None, None]
+
+
+def test_money_coming_back_as_a_reimbursement_drafts_no_vendor(posting_ctx) -> None:
+    ctx = with_vendor_site(posting_ctx, suppliers=BOTH_SUPPLIERS)
+    assert _drafted_vendors(_reimbursement(+1), ctx) == [None, None]
+
+
+def test_a_card_refund_and_a_reimbursement_paid_out_still_draft_their_vendor(posting_ctx) -> None:
+    ctx = with_vendor_site(posting_ctx, suppliers=BOTH_SUPPLIERS)
+    refund = coded(EXPENSE_CODE, transaction_id=CARD_CHARGE, amount=29.0)
+    assert _drafted_vendors(refund, ctx) == ["Microsoft", "Microsoft"]
+    assert _drafted_vendors(_reimbursement(-1), ctx) == ["JetBrains", "JetBrains"]
+
+
+def test_a_second_pass_with_the_vendor_unchanged_sends_no_update(posting_ctx, ledger, site) -> None:
+    charge = coded(EXPENSE_CODE, transaction_id=CARD_CHARGE)
+    ctx = with_vendor_site(posting_ctx)
+    first = draft_vouchers([charge], ctx, ledger, own_account_ids=OWN_ACCOUNTS)
+    assert len(first.drafted) == 1
+    site.requests.clear()
+    second = draft_vouchers([charge], ctx, ledger, own_account_ids=OWN_ACCOUNTS)
+    assert (second.drafted, second.updated, second.attention) == ([], [], [])
+    assert bodies(site, "PUT") == []
+    assert bodies(site, "POST") == []

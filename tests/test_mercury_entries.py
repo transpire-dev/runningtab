@@ -65,6 +65,7 @@ def vendor_site(*, suppliers: dict[str, str] | None = None, dimension_field: str
         dimension_field=dimension_field,
         people_present=frozenset(),
         problems=(),
+        own_account_ids=frozenset(OWN),
     )
 
 
@@ -350,6 +351,51 @@ def test_spend_traced_with_a_transfer_needs_a_person(posting_ctx, ledger, site) 
     verdict = only(classify(ledger))
     assert (verdict.group, verdict.supplier) == (EntryGroup.NEEDS_PERSON, None)
     assert verdict.reason == "txn_transfer_out is internalTransfer: not a card charge or reimbursement"
+
+
+def wire_to_microsoft(sign: int = -1) -> Transaction:
+    """A wire to (sign -1) or from (+1) the counterparty listed under Microsoft."""
+    wire = rows()["txn_wire_payroll"]
+    return dataclasses.replace(wire, id="txn_wire_microsoft", counterparty_id="cp_workspace", amount=sign * 500.0)
+
+
+def test_a_wire_to_a_listed_counterparty_is_a_vendor_to_set(posting_ctx, ledger, site) -> None:
+    wire = wire_to_microsoft()
+    submit(site, "JE-1", wire, "5204", posting_ctx)
+    verdict = only(classify(ledger, transactions=[wire]))
+    assert (verdict.group, verdict.state, verdict.supplier) == (EntryGroup.VENDOR, EntryState.SET, "Microsoft")
+
+
+def test_a_refund_by_wire_from_a_listed_counterparty_is_a_vendor_to_set(posting_ctx, ledger, site) -> None:
+    refund = wire_to_microsoft(+1)
+    submit(site, "JE-1", refund, "5204", posting_ctx)
+    verdict = only(classify(ledger, transactions=[refund]))
+    assert (verdict.group, verdict.supplier) == (EntryGroup.VENDOR, "Microsoft")
+
+
+def test_an_unlisted_wire_is_blank_on_purpose(posting_ctx, ledger, site) -> None:
+    # It may be capital, a transfer or payroll; it carries a vendor once the
+    # file lists its counterparty, and until then nobody is asked about it.
+    wire = rows()["txn_wire_payroll"]
+    submit(site, "JE-1", wire, "5204", posting_ctx)
+    verdict = only(classify(ledger, transactions=[wire]))
+    assert (verdict.group, verdict.state, verdict.supplier) == (EntryGroup.ON_PURPOSE, None, None)
+
+
+def test_a_listed_wire_traced_with_a_transfer_needs_a_person(posting_ctx, ledger, site) -> None:
+    wire = wire_to_microsoft()
+    submit(site, "JE-1", wire, "5204", posting_ctx)
+    reconcile(site, "BT-1", "txn_transfer_out", "JE-1")
+    verdict = only(classify(ledger, transactions=[wire, rows()["txn_transfer_out"]]))
+    assert (verdict.group, verdict.supplier) == (EntryGroup.NEEDS_PERSON, None)
+    assert verdict.reason == "txn_transfer_out is internalTransfer: not a card charge or reimbursement"
+
+
+def test_an_own_account_transfer_never_resolves_even_when_its_id_is_listed(posting_ctx, ledger, site) -> None:
+    listing_own = parse_vendors('[vendors.Microsoft]\ncard = ["acct_chk_2"]\n', source="vendors.toml")
+    submit(site, "JE-1", rows()["txn_transfer_out"], "1112", posting_ctx)
+    verdict = only(classify(ledger, vendor_site(vendors=listing_own), transactions=[rows()["txn_transfer_out"]]))
+    assert (verdict.group, verdict.supplier) == (EntryGroup.ON_PURPOSE, None)
 
 
 def test_an_entry_naming_a_transaction_not_read_needs_a_person(posting_ctx, ledger, site) -> None:

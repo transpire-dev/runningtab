@@ -35,6 +35,7 @@ from runningtab.period.lock import LockState
 from runningtab.vendors import Gap, parse_vendors
 from tests.conftest import all_transactions, by_id, example_vendors, payload, transactions_from
 from tests.test_mercury_posting import _Site
+from tests.test_mercury_vouchers import OWN_ACCOUNTS
 
 NOW = dt.datetime(2026, 9, 1, 12, 0, tzinfo=dt.UTC)
 
@@ -227,7 +228,9 @@ def test_a_snapshot_posts_one_bank_transaction_per_settled_transaction(
 
 def test_a_snapshot_posts_a_card_row_with_its_supplier_as_party(mercury, ledger, site, posting_ctx, state) -> None:
     site.documents[("Supplier", "Microsoft")] = {"supplier_name": "Microsoft", "disabled": 0}
-    ctx = dataclasses.replace(posting_ctx, vendor_site=read_vendor_site(ledger, example_vendors()))
+    ctx = dataclasses.replace(
+        posting_ctx, vendor_site=read_vendor_site(ledger, example_vendors(), own_account_ids=OWN_ACCOUNTS)
+    )
     run_snapshot(mercury, ledger, ctx, state, now=NOW)
     rows = bank_rows(site)
     assert (rows["txn_card_saas"]["party_type"], rows["txn_card_saas"]["party"]) == ("Supplier", "Microsoft")
@@ -1334,7 +1337,9 @@ def _install_vendor_dimension(site: _Site) -> None:
 
 
 def _vendor_ctx(posting_ctx, ledger, vendors=None):
-    return dataclasses.replace(posting_ctx, vendor_site=read_vendor_site(ledger, vendors or example_vendors()))
+    return dataclasses.replace(
+        posting_ctx, vendor_site=read_vendor_site(ledger, vendors or example_vendors(), own_account_ids=OWN_ACCOUNTS)
+    )
 
 
 def test_a_run_without_vendors_reports_exactly_as_before(
