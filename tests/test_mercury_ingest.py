@@ -1374,6 +1374,33 @@ def test_an_unlisted_card_name_is_reported_and_fails_the_run(
     assert "unlisted     1  (spend vendors.toml does not name; no vendor is guessed -- add it to the file)" in output
 
 
+def _bank_transaction_lists(site: _Site) -> int:
+    """Reads of every Bank Transaction: lists with no filter, as opposed to one row looked up by id."""
+    return sum(
+        1
+        for request in site.requests
+        if request.method == "GET"
+        and request.url.path.replace("%20", " ").endswith("/document/Bank Transaction")
+        and "filters" not in request.url.params
+    )
+
+
+def test_a_sync_with_vendors_lists_the_bank_transactions_no_more_often_than_one_without(
+    mercury, ledger, site, posting_ctx, state
+) -> None:
+    # The party report uses the rows the hint sweep read after posting.
+    site.documents[("Supplier", "Microsoft")] = {"supplier_name": "Microsoft", "disabled": 0}
+    _install_vendor_dimension(site)
+    run_snapshot(mercury, ledger, posting_ctx, state, now=NOW)
+    lists = {}
+    for name, ctx in (("without", posting_ctx), ("with", _vendor_ctx(posting_ctx, ledger))):
+        site.requests.clear()
+        run_sync(mercury, ledger, ctx, state, now=NOW)
+        lists[name] = _bank_transaction_lists(site)
+    assert lists["without"] >= 1
+    assert lists["with"] == lists["without"]
+
+
 def test_missing_setup_is_said_and_no_vendor_is_written(mercury, ledger, site, posting_ctx, state) -> None:
     # Suppliers are there, the dimension is not.
     for name in ("Microsoft", "JetBrains"):

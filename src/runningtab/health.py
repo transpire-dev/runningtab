@@ -44,7 +44,7 @@ from runningtab.mercury.models import Account, CreditAccount, Status, Transactio
 from runningtab.mercury.state import RETENTION, Cursor
 from runningtab.period import PeriodError
 from runningtab.site import SiteCredentialError
-from runningtab.vendors import VendorsError, VendorSite, unlisted
+from runningtab.vendors import Gap, VendorsError, VendorSite, unlisted
 
 # The statuses whose effect on `currentBalance` has actually been measured:
 # `sent` counts toward it, `pending` and `failed` do not, on two sandbox
@@ -638,7 +638,10 @@ def untagged_spend(
     items: list[tuple[int, str]] = []
 
     gaps = unlisted(transactions.values(), site.vendors, now, own_account_ids=[ledger.account_id for ledger in ledgers])
-    counted = {transaction_id for gap in gaps for transaction_id in gap.transaction_ids}
+    # Only a vendor-name gap speaks for an entry's own problem: a missing
+    # person is the bank line's party, and must not hide what is wrong with
+    # the entry.
+    counted = {transaction_id for gap in gaps if gap.gap is not Gap.PERSON for transaction_id in gap.transaction_ids}
     for gap in gaps:
         named = f"  id {gap.counterparty_id}" if gap.counterparty_id is not None else ""
         items.append((gap.oldest_days, f"{gap.gap}: {gap.name}{named} ({len(gap.transaction_ids)} rows)"))

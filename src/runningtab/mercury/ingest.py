@@ -534,7 +534,7 @@ def sweep_hints(
     report: IngestReport,
     *,
     dry_run: bool = False,
-) -> None:
+) -> LedgerRows:
     """Bring Mercury's GL code and note up to date on every settled row no event touched.
 
     Coding a transaction at Mercury -- picking its GL code, writing its note --
@@ -555,7 +555,9 @@ def sweep_hints(
     and stamping one here would claim the log said something it did not.
 
     Reads the posted rows once, after the event path has written, rather than
-    once per transaction -- see `LedgerRows`.
+    once per transaction -- see `LedgerRows` -- and returns them, so the
+    vendor report can use the same read. The sweep writes only GL codes and
+    notes, never a party, so the rows still say which lines lack one.
     """
     posted = bank_transaction_rows(ledger)
     for transaction in transactions:
@@ -567,6 +569,7 @@ def sweep_hints(
         apply_transaction(
             transaction, ctx, ledger, report, version=None, dry_run=dry_run, refresh_only=True, posted=posted
         )
+    return posted
 
 
 def propose_vouchers(
@@ -605,6 +608,7 @@ def report_vendors(
     *,
     own_account_ids: Iterable[str],
     now: dt.datetime,
+    posted: LedgerRows | None = None,
 ) -> None:
     """Say what the vendor vocabulary could not do this run, so a blank vendor never goes unexplained.
 
@@ -612,8 +616,9 @@ def report_vendors(
     `vendors` attention line each, from `VendorSite.problems`), the spend the
     file does not name, and the existing Bank Transactions still waiting for
     their party. Reads and writes nothing about the vocabulary beyond one paged
-    read of the Bank Transactions; a books directory with no `vendors.toml`
-    has no vendor site and makes no request here.
+    read of the Bank Transactions, and not that when `posted` holds rows read
+    after this run posted; a books directory with no `vendors.toml` has no
+    vendor site and makes no request here.
 
     A transaction with two Bank Transactions gets a party on neither; it is
     reported here, by name, so a person can remove one.
@@ -624,7 +629,8 @@ def report_vendors(
     own = list(own_account_ids)
     report.attention.extend(("vendors", problem) for problem in site.problems)
     report.unlisted = unlisted(transactions, site.vendors, now, own_account_ids=own)
-    changes = plan_bank_parties(transactions, bank_transaction_rows(ledger), site, own_account_ids=own)
+    rows = bank_transaction_rows(ledger) if posted is None else posted
+    changes = plan_bank_parties(transactions, rows, site, own_account_ids=own)
     report.awaiting_party = [change.bank_transaction for change in changes if change.action is PartyAction.SET]
     report.attention.extend(
         (
@@ -842,10 +848,10 @@ def run_sync(
     # the bank arrives no other way -- see `sweep_hints` -- and it changes
     # nothing above it: the cursor, the dedup set and the version guard are the
     # log's, and the sweep never touches them.
-    sweep_hints(transactions, ctx, ledger, report, dry_run=dry_run)
+    posted = sweep_hints(transactions, ctx, ledger, report, dry_run=dry_run)
     propose_vouchers(transactions, ctx, ledger, report, own_account_ids=account_ids, dry_run=dry_run)
     fetch_receipts(transactions, ledger, report, receipts=receipts, dry_run=dry_run)
-    report_vendors(transactions, ctx, ledger, report, own_account_ids=account_ids, now=now)
+    report_vendors(transactions, ctx, ledger, report, own_account_ids=account_ids, now=now, posted=posted)
     if not report.balances:
         # `balances_ok` is vacuously true over no accounts, so losing account
         # visibility during a quiet spell produced a clean report and a
