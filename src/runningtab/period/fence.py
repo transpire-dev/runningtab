@@ -95,7 +95,7 @@ def install_fence(admin: _AdminClient, probe_role: str) -> list[tuple[str, str]]
     Setter by its `(doc_type, field_name, property)`, insert when absent,
     update `value` when it differs. Needs an administrator -- the books bot's
     role carries no Property Setter permission, deliberately, the same reason
-    it carries no Custom Field permission.
+    it may read Custom Field but not write it.
 
     Does **not** call `revoke_grants_except` for System Manager: that is a
     standard role this code does not own, and reconciling it down to exactly

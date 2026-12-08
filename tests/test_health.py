@@ -12,6 +12,8 @@ import datetime as dt
 from decimal import Decimal
 from typing import Any
 
+import pytest
+
 from runningtab.health import (
     AccountLedger,
     Check,
@@ -651,14 +653,25 @@ def vendor_ledgers(*transactions: Transaction) -> list[AccountLedger]:
     return [AccountLedger("acct_chk_1", "Checking", Decimal(0), tuple(held))]
 
 
-def vendor_site(*, dimension_field: str | None = "vendor", vendors_toml: str | None = None) -> VendorSite:
+NO_DIMENSION = (
+    "no enabled Supplier accounting dimension, so drafts carry no vendor; "
+    "run `runningtab vendors install-dimension` as an administrator"
+)
+
+
+def vendor_site(
+    *, dimension_field: str | None = "vendor", vendors_toml: str | None = None, problems: tuple[str, ...] | None = None
+) -> VendorSite:
+    """A read vendor side; with no dimension field its problems say why, as `read_vendor_site`'s do."""
     vendors = example_vendors() if vendors_toml is None else parse_vendors(vendors_toml, source="vendors.toml")
+    if problems is None:
+        problems = (NO_DIMENSION,) if dimension_field is None else ()
     return VendorSite(
         vendors=vendors,
         suppliers={"Microsoft": "Microsoft"},
         dimension_field=dimension_field,
         people_present=frozenset(),
-        problems=(),
+        problems=problems,
     )
 
 
@@ -810,6 +823,24 @@ def test_no_dimension_is_an_error_section():
 
     assert check.outcome is Outcome.ERROR
     assert "runningtab vendors install-dimension" in check.summary
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "2 enabled Supplier accounting dimensions exist ('vendor' and 'payee'); disable all but one in the desk",
+        "the reader may not read Custom Field; run `runningtab access provision --target test --profile reader`",
+    ],
+)
+def test_an_unusable_dimension_is_reported_in_the_sites_own_words(problem):
+    # Telling a person to install a dimension the site already has sends
+    # them to the wrong fix; the problem line names the right one.
+    site = vendor_site(dimension_field=None, problems=(problem, "JetBrains has no Supplier on the site"))
+    check = untagged_spend(vendor_ledgers(), site, [], VENDORS_NOW)
+
+    assert check.outcome is Outcome.ERROR
+    assert check.summary == f"{problem}; JetBrains has no Supplier on the site"
+    assert "install-dimension" not in check.summary
 
 
 def test_a_malformed_vendors_file_is_an_error_section():

@@ -14,11 +14,13 @@ import httpx2
 import pytest
 from icedcoffee_sync.frappe.client import Client, SiteConfig
 
+from runningtab.access import GRANTS, READER_GRANTS
 from runningtab.chart import load_chart_entries
 from runningtab.mercury.mapping import parse_mapping
 from runningtab.mercury.session import posting_context, read_vendor_site
 from runningtab.period import PeriodError
 from runningtab.period.lock import LockState
+from runningtab.site import Profile, Target
 from runningtab.vendors import Party, parse_vendors
 from tests.conftest import EXAMPLE_BOOKS, TEST_MAPPING_TOML, example_vendors
 from tests.test_mercury_posting import _Site
@@ -319,3 +321,80 @@ def test_a_reimbursement_never_falls_back_to_its_merchants_supplier(site, ledger
     assert vendor_site.party_for(_reimbursement()) is None
     # The journal entry's vendor is still the merchant.
     assert vendor_site.supplier_for(_reimbursement()) == "JetBrains"
+
+
+def _doctypes_listed(site: _Site) -> set[str]:
+    """The doctypes the requests so far listed: `/api/v2/document/<doctype>`."""
+    paths = [request.url.path.replace("%20", " ").split("/") for request in site.requests if request.method == "GET"]
+    return {parts[-1] for parts in paths if parts[-2] == "document"}
+
+
+def test_every_doctype_the_vendor_side_reads_is_granted_read_to_the_bot_and_the_reader(site, ledger) -> None:
+    # Derived from the requests, so a read added later without a grant fails
+    # here rather than on a real site, where it would leave every draft blank.
+    _site_with_everything(site)
+    site.requests.clear()
+    read_vendor_site(ledger, example_vendors())
+    doctypes = _doctypes_listed(site)
+    assert {"Supplier", "Accounting Dimension", "Custom Field", "Shareholder"} <= doctypes
+    for grants in (GRANTS, READER_GRANTS):
+        readable = {g.doctype for g in grants if "read" in g.ptypes and g.permlevel == 0}
+        assert doctypes <= readable, doctypes - readable
+
+
+class _SiteRefusing(_Site):
+    """A site answering Frappe's permission error for every list of one doctype."""
+
+    def __init__(self, doctype: str) -> None:
+        super().__init__()
+        self.refusing = doctype
+
+    def handler(self, request):
+        if request.url.path.replace("%20", " ").endswith(f"/{self.refusing}"):
+            self.requests.append(request)
+            return httpx2.Response(403, json={"errors": [{"type": "PermissionError", "message": "no"}]})
+        return super().handler(request)
+
+
+@pytest.mark.parametrize(
+    ("profile", "command"),
+    [
+        (Profile.BOT, "the books bot may not read Custom Field; run `runningtab access provision --target test`"),
+        (
+            Profile.READER,
+            "the reader may not read Custom Field; run `runningtab access provision --target test --profile reader`",
+        ),
+    ],
+)
+def test_a_refused_custom_field_read_names_the_grant_not_the_install(profile, command) -> None:
+    refusing = _SiteRefusing("Custom Field")
+    _site_with_everything(refusing)
+    with Client(SITE, transport=httpx2.MockTransport(refusing.handler)) as client:
+        vendor_site = read_vendor_site(client, example_vendors(), target=Target.TEST, profile=profile)
+    assert vendor_site.dimension_field is None
+    [line] = [line for line in vendor_site.problems if "Custom Field" in line]
+    assert line.startswith(command)
+    assert not any("install-dimension" in line for line in vendor_site.problems)
+
+
+def test_a_refused_accounting_dimension_read_names_that_doctype() -> None:
+    refusing = _SiteRefusing("Accounting Dimension")
+    _site_with_everything(refusing)
+    with Client(SITE, transport=httpx2.MockTransport(refusing.handler)) as client:
+        vendor_site = read_vendor_site(client, example_vendors(), target=Target.BOOKS)
+    expected = "the books bot may not read Accounting Dimension; run `runningtab access provision --target books`"
+    assert any(line.startswith(expected) for line in vendor_site.problems)
+
+
+def test_a_refused_party_type_other_than_shareholder_names_the_policy_not_provisioning() -> None:
+    # Provisioning grants read on Shareholder alone, so telling a person to
+    # run it for an Employee party would send them round in a circle.
+    refusing = _SiteRefusing("Employee")
+    _site_with_everything(refusing)
+    with Client(SITE, transport=httpx2.MockTransport(refusing.handler)) as client:
+        vendor_site = read_vendor_site(client, TWO_PARTY_TYPES, target=Target.TEST)
+    [line] = vendor_site.problems
+    assert "Employee" in line
+    assert "granted read on Shareholder only" in line
+    assert "access policy" in line
+    assert "runningtab access provision" not in line

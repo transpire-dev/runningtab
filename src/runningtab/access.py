@@ -63,8 +63,13 @@ GRANTS: tuple[PermissionGrant, ...] = (
     PermissionGrant("File", frozenset({"read", "write", "create"})),
     # The sync reads the Supplier dimension's fieldname and checks each
     # `[people]` party exists before linking it, because a link to a missing
-    # record refuses the whole Bank Transaction.
+    # record refuses the whole Bank Transaction. Custom Field is how it learns
+    # the dimension's field exists on every doctype that carries it; Frappe
+    # gives read on it to System Manager alone, so it is granted here. Read
+    # only: an ingest that could reshape doctypes is a larger thing than one
+    # that posts into them.
     PermissionGrant("Accounting Dimension", frozenset({"read"})),
+    PermissionGrant("Custom Field", frozenset({"read"})),
     PermissionGrant("Shareholder", frozenset({"read"})),
     # A forecast is written once and never changed: create without write or
     # delete. Its child tables inherit the parent's permissions.
@@ -105,7 +110,9 @@ READER_GRANTS: tuple[PermissionGrant, ...] = (
     PermissionGrant("Bank Transaction", frozenset({"read"})),
     PermissionGrant("File", frozenset({"read"})),
     PermissionGrant("Supplier", frozenset({"read"})),
+    # `health` reads the vendor side as the bot's sync does; see `GRANTS`.
     PermissionGrant("Accounting Dimension", frozenset({"read"})),
+    PermissionGrant("Custom Field", frozenset({"read"})),
     PermissionGrant("Shareholder", frozenset({"read"})),
     # Version ships read to System Manager and Administrator only
     # (frappe/core/doctype/version/version.json); the reader inherits
@@ -142,6 +149,7 @@ READER_PROHIBITED: dict[str, frozenset[str]] = dict.fromkeys(
         "Sales Invoice",
         "Version",
         "Accounting Dimension",
+        "Custom Field",
         "Shareholder",
     ),
     MUTATING_PTYPES,

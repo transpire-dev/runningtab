@@ -626,11 +626,13 @@ def untagged_spend(
     stays out; the backfill plan names it.
     """
     if site.dimension_field is None:
+        # The site's own words: the dimension may be absent, doubled, missing
+        # its fields, or unreadable to this credential, and each has its own fix.
         return Check(
             key=_UNTAGGED_KEY,
             title=_UNTAGGED_TITLE,
             outcome=Outcome.ERROR,
-            summary="the site has no vendor dimension; run `runningtab vendors install-dimension` as an administrator",
+            summary="; ".join(site.problems) or "the site's vendor dimension cannot be used",
         )
     transactions = {t.id: t for ledger in ledgers for t in ledger.transactions}
     items: list[tuple[int, str]] = []
