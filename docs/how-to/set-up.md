@@ -124,6 +124,15 @@ runningtab vendors install-dimension --target books
 
 The command creates a dimension labelled `Vendor` with the fieldname `vendor`. ERPNext adds the field to Journal Entry Account and GL Entry in a background job, so the command waits up to five minutes for both. Re-running it verifies the dimension instead of creating another. It warns when submitted entries cannot be backfilled by repost.
 
+Every vendor in `vendors.toml` also needs a Supplier on the site. Plan what is missing, read it, then apply:
+
+```sh
+runningtab vendors plan --target books
+runningtab vendors apply --target books
+```
+
+`apply` only creates. A Supplier is matched to a vendor by its exact name (case and spacing ignored), and one you made by hand is never renamed, disabled or deleted. A Supplier the file does not name is listed and left. A vendor whose Supplier is disabled, or that has two Suppliers with its name, is a refusal: fix it in the desk and plan again. `plan --require-empty` exits 1 until every vendor has a Supplier.
+
 Continue with [daily reconciliation](daily.md).
 
 ## Rotating a key
