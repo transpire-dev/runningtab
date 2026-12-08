@@ -49,7 +49,7 @@ from runningtab.period.lock import LockState
 if TYPE_CHECKING:
     # Annotation only: `runningtab.mercury.vouchers` imports this module.
     from runningtab.mercury.vouchers import Chart
-    from runningtab.vendors import VendorSite
+    from runningtab.vendors import Party, VendorSite
 
 BANK_TRANSACTION = "Bank Transaction"
 # Not written here -- `runningtab.mercury.vouchers` drafts the voucher -- but named
@@ -299,7 +299,7 @@ def bank_transaction(transaction: Transaction, ctx: PostingContext) -> dict[str,
 # What a lookup reads back: enough to compare a submitted row's content with
 # Mercury's, to see which Mercury fields are already on it, and to write back
 # only if nobody has changed it since (`as_read`).
-_LOOKUP_FIELDS = ["name", "docstatus", "modified", *BANK_TRANSACTION_CONTENT, *MERCURY_FIELDS]
+_LOOKUP_FIELDS = ["name", "docstatus", "modified", "party_type", "party", *BANK_TRANSACTION_CONTENT, *MERCURY_FIELDS]
 
 
 def as_read(row: dict[str, Any]) -> dict[str, Any]:
@@ -495,6 +495,7 @@ def plan(
     *,
     resource_version: int | None = None,
     posted: LedgerRows | None = None,
+    party: Party | None = None,
 ) -> Plan:
     """Decide what `upsert` would do for this document, writing nothing.
 
@@ -514,6 +515,11 @@ def plan(
     what a person coded at the bank, not what happened, and a note or GL code
     that arrives after the person submitted is exactly what those fields are
     for; a person keeps every decision about the money.
+
+    `party` is who the money went to, and goes onto a brand-new submitted row
+    only. An adopted or amended row keeps whatever party it has, or lacks: a
+    person's choice is theirs, and rows already in the ledger are brought up to
+    date by the vendors backfill, never by a sync.
 
     A transaction with no document of its own, carrying a trace number, looks
     for a row imported by hand: same Bank Account, same number in
@@ -536,19 +542,26 @@ def plan(
         body[RESOURCE_VERSION_FIELD] = resource_version
     existing = find_existing(ledger, transaction_id) if posted is None else existing_in(posted, transaction_id)
     if existing is None:
-        return _plan_adoption(ledger, body, transaction)
+        return _plan_adoption(ledger, body, transaction, party)
     return _plan_amendment(existing, body, transaction)
 
 
-def _submitted(body: dict[str, Any]) -> dict[str, Any]:
-    """A new row's body, submitted on insert. The only place this module sets a docstatus."""
-    return {**body, "docstatus": 1}
+def _submitted(body: dict[str, Any], party: Party | None) -> dict[str, Any]:
+    """A new row's body, submitted on insert, with its party when one is established.
+
+    The only place this module sets a docstatus or a party.
+    """
+    submitted = {**body, "docstatus": 1}
+    if party is not None:
+        submitted["party_type"] = party.party_type
+        submitted["party"] = party.party
+    return submitted
 
 
-def _plan_adoption(ledger: Ledger, body: dict[str, Any], transaction: Transaction) -> Plan:
+def _plan_adoption(ledger: Ledger, body: dict[str, Any], transaction: Transaction, party: Party | None) -> Plan:
     """Adopt the one hand-imported row carrying this transaction's trace number, or plan a fresh submitted row."""
     if not transaction.tracking_number:
-        return Plan(Outcome.SUBMITTED, BANK_TRANSACTION, body=_submitted(body))
+        return Plan(Outcome.SUBMITTED, BANK_TRANSACTION, body=_submitted(body, party))
     matches = find_by_reference(ledger, body["bank_account"], transaction.tracking_number)
     if len(matches) > 1:
         names = ", ".join(str(row["name"]) for row in matches)
@@ -562,7 +575,7 @@ def _plan_adoption(ledger: Ledger, body: dict[str, Any], transaction: Transactio
         return Plan(
             Outcome.ADOPTED, BANK_TRANSACTION, str(matches[0]["name"]), {**_mercury_fields(body), **as_read(matches[0])}
         )
-    return Plan(Outcome.SUBMITTED, BANK_TRANSACTION, body=_submitted(body))
+    return Plan(Outcome.SUBMITTED, BANK_TRANSACTION, body=_submitted(body, party))
 
 
 def _plan_amendment(existing: dict[str, Any], body: dict[str, Any], transaction: Transaction) -> Plan:

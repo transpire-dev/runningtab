@@ -40,6 +40,7 @@ from runningtab.mercury.posting import (
     plan,
     upsert,
 )
+from runningtab.vendors import Party
 from tests.conftest import (
     ACCOUNT_DOCUMENT_NAMES,
     EXAMPLE_BOOKS,
@@ -727,6 +728,57 @@ def test_only_a_new_bank_transaction_ever_carries_a_docstatus(ledger, site, post
     assert len(_puts(site)) == 2
     assert all("docstatus" not in body for body in _puts(site))
     assert site.documents[("Bank Transaction", "BT-HAND-1")]["docstatus"] == 0
+
+
+# --- the party -----------------------------------------------------------------
+
+
+def _new_row_body(ledger, posting_ctx, transaction, party: Party | None) -> dict[str, Any]:
+    verdict = plan(ledger, bank_transaction(transaction, posting_ctx), transaction, party=party)
+    assert verdict.outcome is Outcome.SUBMITTED
+    return verdict.body
+
+
+def test_a_new_card_row_is_posted_with_its_supplier_as_party(ledger, posting_ctx) -> None:
+    transaction = by_id(all_transactions())["txn_card_saas"]
+    body = _new_row_body(ledger, posting_ctx, transaction, Party("Supplier", "Microsoft"))
+    assert (body["party_type"], body["party"], body["docstatus"]) == ("Supplier", "Microsoft", 1)
+
+
+def test_a_new_reimbursement_is_posted_with_its_person_as_party(ledger, posting_ctx) -> None:
+    transaction = dataclasses.replace(
+        by_id(all_transactions())["txn_card_ai"],
+        kind="expenseReimbursement",
+        counterparty_id="cp_member_1",
+    )
+    body = _new_row_body(ledger, posting_ctx, transaction, Party("Shareholder", "SH-0001"))
+    assert (body["party_type"], body["party"], body["docstatus"]) == ("Shareholder", "SH-0001", 1)
+
+
+def test_an_amendment_or_adoption_never_writes_a_party(ledger, site, posting_ctx) -> None:
+    party = Party("Supplier", "Microsoft")
+    transaction = by_id(all_transactions())["txn_ach_utilities"]
+    # Amendment: a draft a person gave a party, whose content Mercury disagrees with.
+    _hand_imported(site, reference=TRACE, name="BT-DRAFT", docstatus=0, party="Someone", party_type="Supplier")
+    site.documents[("Bank Transaction", "BT-DRAFT")][TRANSACTION_ID_FIELD] = transaction.id
+    amended = plan(ledger, bank_transaction(transaction, posting_ctx), transaction, party=party)
+    assert amended.outcome is Outcome.UPDATED
+    assert "party" not in amended.body
+    assert "party_type" not in amended.body
+    # Adoption: a hand-imported row found by its trace number.
+    del site.documents[("Bank Transaction", "BT-DRAFT")]
+    _hand_imported(site, reference=TRACE, party="Someone")
+    adopted = plan(ledger, bank_transaction(transaction, posting_ctx), transaction, party=party)
+    assert adopted.outcome is Outcome.ADOPTED
+    assert "party" not in adopted.body
+    assert "party_type" not in adopted.body
+
+
+def test_a_row_with_no_party_posts_as_before(ledger, posting_ctx) -> None:
+    transaction = by_id(all_transactions())["txn_card_saas"]
+    body = _new_row_body(ledger, posting_ctx, transaction, None)
+    assert "party" not in body
+    assert "party_type" not in body
 
 
 def test_a_drafts_only_client_refuses_to_post_a_bank_transaction_before_sending(site, posting_ctx) -> None:
