@@ -63,6 +63,7 @@ from runningtab.chart import (
     suspense_account,
 )
 from runningtab.coa import Context, PlanChangedError, PruneOutcome
+from runningtab.dimension import DimensionError, install_vendor_dimension
 from runningtab.doc import render_doc
 from runningtab.forecast.compute import Forecast, compute
 from runningtab.forecast.doctype import install_doctypes, is_installed, write_forecast
@@ -169,6 +170,11 @@ categories_app = typer.Typer(
     no_args_is_help=True,
 )
 mercury_app.add_typer(categories_app, name="categories")
+vendors_app = typer.Typer(
+    help="The vendors in vendors.toml: their Suppliers, the ledger dimension, and the backfills.",
+    no_args_is_help=True,
+)
+app.add_typer(vendors_app, name="vendors")
 
 TargetOption = Annotated[Target, typer.Option("--target", help="Which site to act on.")]
 CompanyOption = Annotated[str | None, typer.Option("--company", help="Company name; defaults to the site's only one.")]
@@ -2322,3 +2328,29 @@ def forecast_install_doctype(ctx: typer.Context, target: TargetOption, yes: YesO
     with _forecast_refusals(), Client(config) as client:
         for label, outcome in install_doctypes(client):
             typer.echo(f"  {outcome:9} {label}")
+
+
+@vendors_app.command("install-dimension")
+def vendors_install_dimension(ctx: typer.Context, target: TargetOption, yes: YesOption = False) -> None:
+    """Create the Vendor accounting dimension on Supplier, as an administrator.
+
+    The dimension is a site setting, so the books bot cannot make it. It puts
+    a `vendor` field on Journal Entry Account and GL Entry; ERPNext adds those
+    in a background job, so this waits for them. Re-running verifies instead of
+    creating a second one.
+    """
+    config = admin_config(_books(ctx).site, target)
+    typer.echo(f"site: {config.url}")
+    _confirm(yes, f"create the Vendor accounting dimension on {config.url}?")
+    with Client(config) as client:
+        try:
+            report = install_vendor_dimension(client)
+        except DimensionError as exc:
+            typer.echo(f"refused: {exc}")
+            raise typer.Exit(code=1) from exc
+    typer.echo(f"  {'created' if report.created else 'unchanged':9} Accounting Dimension {report.fieldname}")
+    if not report.editable_after_submit:
+        typer.echo(
+            "warning: the field cannot change on a submitted Journal Entry, "
+            "so submitted entries cannot be backfilled by repost"
+        )

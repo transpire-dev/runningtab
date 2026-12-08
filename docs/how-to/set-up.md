@@ -108,6 +108,22 @@ runningtab mercury snapshot --env production --target books --dry-run
 runningtab mercury snapshot --env production --target books
 ```
 
+## Record vendors
+
+Each payment's vendor is recorded on the ledger with an accounting dimension that links to Supplier. The dimension is a site setting, so an administrator creates it once per site.
+
+First add Journal Entry to Accounts Settings’ **Repost Allowed DocTypes** in the desk. ERPNext decides when the dimension is created whether its field can change on a submitted entry, so do this before the next step.
+
+Run `access provision` to grant the bot what vendors need, then install the dimension on the test site and on the books, as the administrator:
+
+```sh
+runningtab access provision
+runningtab vendors install-dimension --target test
+runningtab vendors install-dimension --target books
+```
+
+The command creates a dimension labelled `Vendor` with the fieldname `vendor`. ERPNext adds the field to Journal Entry Account and GL Entry in a background job, so the command waits up to five minutes for both. Re-running it verifies the dimension instead of creating another. It warns when submitted entries cannot be backfilled by repost.
+
 Continue with [daily reconciliation](daily.md).
 
 ## Rotating a key
