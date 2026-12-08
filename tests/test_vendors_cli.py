@@ -808,3 +808,51 @@ def test_backfill_entries_with_nothing_to_set_does_not_ask(
     assert result.exit_code == 0, result.output
     assert "nothing to set" in result.output
     assert _puts(site) == []
+
+
+def test_backfill_entries_a_write_not_seen_when_read_back_is_printed_checked_and_fails_the_run(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, posting_ctx
+) -> None:
+    site, _, _ = _entries_world(tmp_path, monkeypatch)
+    submit(site, "JE-SET", rows()["txn_card_ai"], "5204", posting_ctx)
+    before = _rows_before(site, "JE-SET")
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "PUT":
+            site.requests.append(request)
+            return httpx2.Response(504, text="<html>504 Gateway Time-out</html>")
+        return site.handler(request)
+
+    monkeypatch.setattr(
+        cli, "Client", lambda cfg: Client(cfg, transport=httpx2.MockTransport(handler), retry_delays=())
+    )
+    result = runner.invoke(app, ["vendors", "backfill-entries", "--target", "test", "--apply", "--yes"])
+    assert result.exit_code == 1
+    out = result.output
+    assert "  not written when read back  JE-SET  HTTP 504: 504 Gateway Time-out; it may still land" in out
+    # Printed at once, and the check still watches for it landing.
+    assert out.index(before[0]) < out.index("not landed: 1")
+    assert "  not landed  JE-SET  the write did not land: lines carry no vendor" in out
+    assert "half done" not in out
+    assert "Traceback" not in out
+
+
+def test_backfill_entries_ctrl_c_during_the_wait_prints_what_was_not_confirmed(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, posting_ctx
+) -> None:
+    site, _, _ = _entries_world(tmp_path, monkeypatch)
+
+    def interrupt(_seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    _check_repost(monkeypatch, sleep=interrupt, step=1.0)
+    submit(site, "JE-A", rows()["txn_card_ai"], "5204", posting_ctx)
+    submit(site, "JE-B", rows()["txn_card_ai"], "5204", posting_ctx)
+    before = {entry: _rows_before(site, entry) for entry in ("JE-A", "JE-B")}
+    result = runner.invoke(app, ["vendors", "backfill-entries", "--target", "test", "--apply", "--yes"])
+    assert result.exit_code != 0
+    assert "check interrupted; not confirmed: JE-A, JE-B" in result.output
+    for entry in ("JE-A", "JE-B"):
+        for line in before[entry]:
+            assert line in result.output
+    assert "Traceback" not in result.output
