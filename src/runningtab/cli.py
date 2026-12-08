@@ -63,7 +63,7 @@ from runningtab.chart import (
     suspense_account,
 )
 from runningtab.coa import Context, PlanChangedError, PruneOutcome
-from runningtab.dimension import DimensionError, install_vendor_dimension
+from runningtab.dimension import DimensionError, DimensionIncompleteError, install_vendor_dimension
 from runningtab.doc import render_doc
 from runningtab.forecast.compute import Forecast, compute
 from runningtab.forecast.doctype import install_doctypes, is_installed, write_forecast
@@ -2345,8 +2345,14 @@ def vendors_install_dimension(ctx: typer.Context, target: TargetOption, yes: Yes
     with Client(config) as client:
         try:
             report = install_vendor_dimension(client)
+        except DimensionIncompleteError as exc:
+            typer.echo(f"incomplete: {exc}")
+            raise typer.Exit(code=1) from exc
         except DimensionError as exc:
             typer.echo(f"refused: {exc}")
+            raise typer.Exit(code=1) from exc
+        except FrappeError as exc:
+            typer.echo(f"refused: the site said no: {re.sub(r'<[^>]+>', '', exc.message)}")
             raise typer.Exit(code=1) from exc
     typer.echo(f"  {'created' if report.created else 'unchanged':9} Accounting Dimension {report.fieldname}")
     if not report.editable_after_submit:

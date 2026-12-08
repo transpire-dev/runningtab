@@ -30,6 +30,10 @@ class DimensionError(RuntimeError):
     """The dimension cannot be installed or verified; the message says what to do."""
 
 
+class DimensionIncompleteError(DimensionError):
+    """The dimension was created, but its fields have not all appeared; running the command again finishes the wait."""
+
+
 @dataclasses.dataclass(frozen=True)
 class DimensionReport:
     created: bool
@@ -46,12 +50,21 @@ def _supplier_dimensions(ledger: Ledger) -> list[dict]:
     )
 
 
+def _enabled(rows: list[dict]) -> list[dict]:
+    """The enabled Supplier dimensions; more than one is a site we cannot pick between."""
+    enabled = [row for row in rows if not row.get("disabled")]
+    if len(enabled) > 1:
+        names = " and ".join(f"{row['fieldname']!r}" for row in enabled)
+        raise DimensionError(
+            f"{len(enabled)} enabled {SUPPLIER} accounting dimensions exist ({names}); disable all but one in the desk"
+        )
+    return enabled
+
+
 def vendor_dimension_field(ledger: Ledger) -> str | None:
     """The fieldname of the enabled Supplier dimension on this site, or None."""
-    for row in _supplier_dimensions(ledger):
-        if not row.get("disabled"):
-            return str(row["fieldname"])
-    return None
+    enabled = _enabled(_supplier_dimensions(ledger))
+    return str(enabled[0]["fieldname"]) if enabled else None
 
 
 def _dimension_fields(ledger: Ledger, fieldname: str) -> dict[str, dict]:
@@ -92,9 +105,10 @@ def install_vendor_dimension(
     existing = _supplier_dimensions(admin)
     created = not existing
     if existing:
-        if all(row.get("disabled") for row in existing):
+        enabled = _enabled(existing)
+        if not enabled:
             raise DimensionError(f"the {SUPPLIER} accounting dimension exists but is disabled; enable it in the desk")
-        fieldname = next(str(row["fieldname"]) for row in existing if not row.get("disabled"))
+        fieldname = str(enabled[0]["fieldname"])
     else:
         fieldname = DIMENSION_FIELD
         admin.insert(
@@ -109,9 +123,11 @@ def install_vendor_dimension(
         if not missing:
             break
         if clock() >= deadline:
-            raise DimensionError(
-                f"the {fieldname} field is still missing on {', '.join(missing)} after {timeout_s:.0f}s; "
-                "ERPNext creates it in a background job, so check the site's scheduler and run this again"
+            was = "was created" if created else "exists"
+            raise DimensionIncompleteError(
+                f"the {SUPPLIER} accounting dimension {was}, but its {fieldname} field is still missing on "
+                f"{', '.join(missing)} after {timeout_s:.0f}s; ERPNext is still adding it in a background job, "
+                "so run this command again"
             )
         sleep(poll_s)
 
