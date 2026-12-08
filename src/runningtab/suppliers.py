@@ -16,7 +16,7 @@ from typing import Any
 
 from runningtab.dimension import SUPPLIER
 from runningtab.mercury.posting import PAGE_ORDER, Ledger
-from runningtab.vendors import Vendors, _normalise
+from runningtab.vendors import Vendors, normalise
 
 
 def read_suppliers(ledger: Ledger) -> list[dict[str, Any]]:
@@ -48,12 +48,12 @@ class SupplierPlan:
 def plan_suppliers(vendors: Vendors, rows: list[dict[str, Any]]) -> SupplierPlan:
     by_name: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
-        by_name.setdefault(_normalise(str(row.get("supplier_name") or "")), []).append(row)
+        by_name.setdefault(normalise(str(row.get("supplier_name") or "")), []).append(row)
     creates: list[str] = []
     present: dict[str, str] = {}
     refusals: list[str] = []
     for vendor in vendors.names:
-        matches = by_name.get(_normalise(vendor), [])
+        matches = by_name.get(normalise(vendor), [])
         if not matches:
             creates.append(vendor)
         elif len(matches) > 1:
@@ -63,11 +63,11 @@ def plan_suppliers(vendors: Vendors, rows: list[dict[str, Any]]) -> SupplierPlan
             refusals.append(f"{vendor}: its Supplier {matches[0]['name']} is disabled; enable it in the desk")
         else:
             present[vendor] = str(matches[0]["name"])
-    wanted = {_normalise(vendor) for vendor in vendors.names}
+    wanted = {normalise(vendor) for vendor in vendors.names}
     extras = tuple(
         str(row.get("supplier_name") or row["name"])
         for row in rows
-        if _normalise(str(row.get("supplier_name") or "")) not in wanted
+        if normalise(str(row.get("supplier_name") or "")) not in wanted
     )
     return SupplierPlan(tuple(creates), present, extras, tuple(refusals))
 

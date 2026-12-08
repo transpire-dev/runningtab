@@ -15,6 +15,7 @@ from icedcoffee_sync.frappe.client import Client, SiteConfig
 from icedcoffee_sync.frappe.errors import PermissionError_, RateLimitError
 
 from runningtab import cli
+from runningtab.mercury import ingest
 from runningtab.mercury.client import MercuryClient, MercuryEnv, config_for
 from runningtab.mercury.ingest import (
     IngestReport,
@@ -22,6 +23,7 @@ from runningtab.mercury.ingest import (
     apply_transaction,
     read_everything,
     reconcile,
+    report_vendors,
     run_snapshot,
     run_sync,
     uncoded_ages,
@@ -32,6 +34,7 @@ from runningtab.mercury.session import read_vendor_site
 from runningtab.mercury.state import IngestState, NoCursorError, StaleCursorError
 from runningtab.mercury.vouchers import Unneeded
 from runningtab.period.lock import LockState
+from runningtab.site import Target
 from runningtab.vendors import Gap, parse_vendors
 from tests.conftest import all_transactions, by_id, example_vendors, payload, transactions_from
 from tests.test_mercury_posting import _Site
@@ -1350,11 +1353,34 @@ def test_a_run_without_vendors_reports_exactly_as_before(
     assert report.unlisted == []
     assert report.awaiting_party == []
     capsys.readouterr()
-    cli._print_report(report, "https://example.test")
+    cli._print_report(report, "https://example.test", target=Target.BOOKS)
     output = capsys.readouterr().out
     assert "unlisted" not in output
     assert "party " not in output
     assert not any(owner == "vendors" for owner, _ in report.attention)
+
+
+def test_the_vendor_report_without_vendors_makes_no_request(ledger, site, posting_ctx) -> None:
+    report = IngestReport()
+    site.requests.clear()
+    report_vendors(all_transactions(), posting_ctx, ledger, report, own_account_ids=OWN_ACCOUNTS, now=NOW)
+    assert site.requests == []
+    assert report == IngestReport()
+
+
+def test_a_sync_without_vendors_makes_no_request_for_them(
+    mercury, ledger, site, posting_ctx, state, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_snapshot(mercury, ledger, posting_ctx, state, now=NOW)
+
+    def requests_of_a_sync() -> list[tuple[str, str]]:
+        site.requests.clear()
+        run_sync(mercury, ledger, posting_ctx, state, now=NOW)
+        return [(request.method, str(request.url)) for request in site.requests]
+
+    with_report = requests_of_a_sync()
+    monkeypatch.setattr(ingest, "report_vendors", lambda *args, **kwargs: None)
+    assert requests_of_a_sync() == with_report
 
 
 def test_an_unlisted_card_name_is_reported_and_fails_the_run(
@@ -1367,8 +1393,11 @@ def test_an_unlisted_card_name_is_reported_and_fails_the_run(
     (item,) = report.unlisted
     assert (item.gap, item.name, item.counterparty_id) == (Gap.CARD_NAME, "JetBrains", "cp_jetbrains")
     assert item.transaction_ids == ("txn_card_ai",)
+    # The fixture has uncoded rows too, so the report's own flag proves
+    # nothing: the item by itself must fail the run.
+    assert IngestReport(unlisted=[item]).needs_attention
     assert report.needs_attention
-    cli._print_report(report, "https://example.test")
+    cli._print_report(report, "https://example.test", target=Target.BOOKS)
     output = capsys.readouterr().out
     assert "card name not listed: JetBrains  id cp_jetbrains" in output
     assert "unlisted     1  (spend vendors.toml does not name; no vendor is guessed -- add it to the file)" in output
@@ -1399,6 +1428,26 @@ def test_a_sync_with_vendors_lists_the_bank_transactions_no_more_often_than_one_
         lists[name] = _bank_transaction_lists(site)
     assert lists["without"] >= 1
     assert lists["with"] == lists["without"]
+
+
+def test_a_bank_line_a_sync_posts_with_its_party_is_not_awaiting_one(mercury, ledger, site, posting_ctx, state) -> None:
+    site.documents[("Supplier", "Microsoft")] = {"supplier_name": "Microsoft", "disabled": 0}
+    _install_vendor_dimension(site)
+    state.record_cursor("evt_0002", NOW)
+    report = run_sync(mercury, ledger, _vendor_ctx(posting_ctx, ledger), state, now=NOW)
+    assert report.submitted
+    assert bank_rows(site)["txn_card_saas"]["party"] == "Microsoft"
+    assert report.awaiting_party == []
+
+
+def test_the_party_block_names_the_runs_target(capsys: pytest.CaptureFixture[str]) -> None:
+    cli._print_report(IngestReport(awaiting_party=["BT-1", "BT-2"]), "https://example.test", target=Target.TEST)
+    output = capsys.readouterr().out
+    assert (
+        "party        2  (Bank Transactions without the party vendors.toml gives them; "
+        "run `runningtab vendors backfill-bank --target test`)"
+    ) in output
+    assert "<target>" not in output
 
 
 def test_missing_setup_is_said_and_no_vendor_is_written(mercury, ledger, site, posting_ctx, state) -> None:

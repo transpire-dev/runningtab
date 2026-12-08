@@ -197,3 +197,10 @@ def test_only_card_rows_and_reimbursements_paid_out_are_expected_to_carry_a_vend
     assert expected == {"txn_card_saas", "txn_card_ai"}
     assert expects_vendor(reimbursement("anything"), OWN)
     assert not expects_vendor(reimbursement("anything", amount=200.0), OWN)
+
+
+def test_a_file_that_is_not_utf8_is_refused_naming_the_file(tmp_path):
+    path = tmp_path / "vendors.toml"
+    path.write_bytes(b'[vendors.Caf\xe9]\ncounterparty = ["x"]\n')
+    with pytest.raises(VendorsError, match=re.escape(f"{path}: not valid UTF-8")):
+        load_vendors(path)

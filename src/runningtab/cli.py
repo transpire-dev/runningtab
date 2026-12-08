@@ -1887,7 +1887,7 @@ def _print_unlisted(unlisted: list[Unlisted]) -> None:
         )
 
 
-def _print_coverage(report: IngestReport) -> None:
+def _print_coverage(report: IngestReport, target: Target) -> None:
     """The two ways the ledger can look fine while being incomplete."""
     if report.uncoded:
         # Rows the person reconciling gets no hint for; somebody codes each one
@@ -1899,7 +1899,7 @@ def _print_coverage(report: IngestReport) -> None:
     if report.awaiting_party:
         typer.echo(
             f"party     {len(report.awaiting_party):4}  (Bank Transactions without the party vendors.toml gives "
-            "them; run `runningtab vendors backfill-bank --target <target>`)"
+            f"them; run `runningtab vendors backfill-bank --target {target}`)"
         )
     for check in report.balances:
         verdict = "ok" if check.ok else f"OFF BY {check.difference}"
@@ -1931,9 +1931,9 @@ def _print_unneeded(report: IngestReport, site_url: str) -> None:
         typer.echo(f"    {_desk_url(site_url, JOURNAL_ENTRY, draft.journal_entry)}")
 
 
-def _print_report(report: IngestReport, site_url: str) -> None:
+def _print_report(report: IngestReport, site_url: str, *, target: Target) -> None:
     _print_ledger_outcome(report)
-    _print_coverage(report)
+    _print_coverage(report, target)
     _print_closed(report)
     _print_unneeded(report, site_url)
     if report.attention:
@@ -2004,7 +2004,7 @@ def _run_ingest(
             dry_run=dry_run,
             receipts=receipts,
         )
-    _print_report(report, config.url)
+    _print_report(report, config.url, target=target)
     if report.needs_attention:
         raise typer.Exit(code=1)
 
