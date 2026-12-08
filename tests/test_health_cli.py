@@ -110,6 +110,9 @@ class FakeSite:
         # Frappe deletes a permlevel-1 field the credential cannot read from
         # the response entirely, rather than returning it as null.
         self.hidden_lock_fields: set[str] = hidden_lock_fields or set()
+        # The vendor sections' reads: no Suppliers and no Supplier dimension, until a test installs them.
+        self.suppliers: _Rows = []
+        self.dimensions: _Rows = []
 
     def __enter__(self):
         return self
@@ -124,6 +127,8 @@ class FakeSite:
         if doctype == "Company":
             wanted = next(value for field, _op, value in kwargs["filters"] if field == "name")
             return [{"name": wanted, "abbr": "VT"}] if wanted in self.companies else []
+        if doctype == "Accounting Dimension":
+            return list(self.dimensions)
         if doctype == "Account":
             wanted = next(value for field, _op, value in kwargs["filters"] if field == "name")
             known = [name for name in (self.account, self.pending_account) if name is not None]
@@ -144,6 +149,8 @@ class FakeSite:
             return iter(self.pending_gl_rows if wanted == self.pending_account else self.gl_rows)
         if doctype == "Version":
             return iter(self.versions)
+        if doctype == "Supplier":
+            return iter(self.suppliers)
         raise AssertionError(f"unexpected iter_all({doctype!r})")
 
 
@@ -583,3 +590,53 @@ def test_the_cursor_age_comes_from_the_ingest_state(wired, tmp_path) -> None:
 
     assert result.exit_code == 1, result.output
     assert "last synced 9 days ago, more than 7" in result.output
+
+
+VENDORS_TOML = """\
+[vendors.Microsoft]
+card = ["cp_workspace"]
+"""
+
+
+def books_with_vendors(tmp_path, text: str):
+    books = tmp_path / "books"
+    shutil.copytree(EXAMPLE_BOOKS_DIR, books)
+    (books / "vendors.toml").write_text(text)
+    return books
+
+
+def test_health_without_a_vendors_file_prints_seven_sections(wired) -> None:
+    # FakeSite refuses any read it was not built for, so a vendor request would fail this too.
+    wired()
+
+    result = runner.invoke(app, ["health", "--target", "test"])
+
+    assert result.exit_code == 0, result.output
+    assert "spend without a vendor" not in result.output
+    assert "7 passed" not in result.output  # two sections are not available, never passed
+    assert "0 failed, 0 could not run, 2 not available" in result.output
+
+
+def test_a_malformed_vendors_file_is_an_error_section(wired, tmp_path) -> None:
+    books = books_with_vendors(tmp_path, "[vendors.Microsoft\n")
+    wired()
+
+    result = runner.invoke(app, ["--books", str(books), "health", "--target", "test"])
+
+    assert result.exit_code == 1, result.output
+    (line,) = [line for line in result.output.splitlines() if line.startswith("spend without a vendor")]
+    assert "ERROR" in line
+    assert "could not run:" in line
+    assert "not valid TOML" in line
+
+
+def test_a_site_without_the_vendor_dimension_is_an_error_section_after_uncoded_spend(wired, tmp_path) -> None:
+    books = books_with_vendors(tmp_path, VENDORS_TOML)
+    wired()
+
+    result = runner.invoke(app, ["--books", str(books), "health", "--target", "test"])
+
+    assert result.exit_code == 1, result.output
+    assert "runningtab vendors install-dimension" in result.output
+    assert result.output.index("uncoded spend, aged") < result.output.index("spend without a vendor")
+    assert result.output.index("spend without a vendor") < result.output.index("suspense contents")

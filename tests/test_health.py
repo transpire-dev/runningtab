@@ -36,12 +36,17 @@ from runningtab.health import (
     unclassified,
     unclassified_statuses,
     uncoded_spend,
+    untagged_spend,
     webhook_subscription_placeholder,
 )
-from runningtab.mercury.models import parse_status
+from runningtab.mercury.entries import EntryGroup, EntryState, EntryVerdict
+from runningtab.mercury.models import Transaction, parse_status
 from runningtab.mercury.state import Cursor
 from runningtab.period import PeriodError
+from runningtab.vendors import VendorSite, parse_vendors
+from tests.conftest import example_vendors
 from tests.test_mercury import fixture, parse_accounts, parse_credit_accounts, parse_transactions
+from tests.test_mercury_vouchers import rows as voucher_rows
 
 CHECKING = "5f1b2a4c-9d6e-4c2f-8a10-3b7d5e9f1c02"
 SAVINGS = "7c3e8d21-4f5a-4b6c-9e0d-1a2b3c4d5e6f"
@@ -633,3 +638,203 @@ def test_a_named_domain_refusal_is_not_prefixed_with_its_type():
     check = guarded("k", "k", _raise)
 
     assert check.summary == "could not run: chart drift: 5299 needs a create"
+
+
+# --- spend without a vendor in the ledger ---------------------------------
+
+VENDORS_NOW = dt.datetime(2026, 8, 20, tzinfo=dt.UTC)
+
+
+def vendor_ledgers(*transactions: Transaction) -> list[AccountLedger]:
+    """One account holding `transactions`, or the voucher fixtures when none are given."""
+    held = transactions or tuple(voucher_rows().values())
+    return [AccountLedger("acct_chk_1", "Checking", Decimal(0), tuple(held))]
+
+
+def vendor_site(*, dimension_field: str | None = "vendor", vendors_toml: str | None = None) -> VendorSite:
+    vendors = example_vendors() if vendors_toml is None else parse_vendors(vendors_toml, source="vendors.toml")
+    return VendorSite(
+        vendors=vendors,
+        suppliers={"Microsoft": "Microsoft"},
+        dimension_field=dimension_field,
+        people_present=frozenset(),
+        problems=(),
+    )
+
+
+def entry_verdict(
+    entry: str = "JE-1",
+    state: EntryState | None = EntryState.SET,
+    *,
+    group: EntryGroup = EntryGroup.VENDOR,
+    transaction_ids: tuple[str, ...] = ("txn_card_saas",),
+    reason: str = "",
+) -> EntryVerdict:
+    vendor = group is EntryGroup.VENDOR
+    return EntryVerdict(
+        journal_entry=entry,
+        posting_date=dt.date(2026, 8, 10),
+        transaction_ids=transaction_ids,
+        group=group,
+        state=state if vendor else None,
+        supplier="Microsoft" if vendor else None,
+        reason=reason,
+        lines=(),
+        modified=f"{entry}-modified",
+        ledger_rows=(),
+    )
+
+
+def unlisted_card_charge() -> Transaction:
+    return dataclasses.replace(voucher_rows()["txn_card_saas"], counterparty_id="cp_unknown", counterparty_name="Acme")
+
+
+def test_an_unlisted_name_is_an_item_until_listed():
+    charge = unlisted_card_charge()
+
+    before = untagged_spend(vendor_ledgers(charge), vendor_site(), [], VENDORS_NOW)
+    assert before.key == "untagged-spend"
+    assert before.title == "spend without a vendor, aged"
+    assert before.outcome is Outcome.PASS
+    assert before.summary == "1 item, none older than 14 days"
+    assert any("Acme" in line for line in before.detail)
+
+    listed = untagged_spend(
+        vendor_ledgers(charge),
+        vendor_site(vendors_toml='[vendors.Microsoft]\ncard = ["cp_unknown"]\n'),
+        [],
+        VENDORS_NOW,
+    )
+    assert listed.outcome is Outcome.PASS
+    assert listed.summary == "every card charge and reimbursement carries its vendor"
+    assert listed.detail == ()
+
+
+def test_an_entry_submitted_blank_stays_after_its_name_is_listed():
+    blank = untagged_spend(vendor_ledgers(), vendor_site(), [entry_verdict("JE-1", EntryState.SET)], VENDORS_NOW)
+    assert blank.outcome is Outcome.PASS
+    assert blank.summary == "1 item, none older than 14 days"
+    (line,) = blank.detail
+    assert "JE-1 submitted without its vendor Microsoft; run runningtab vendors backfill-entries" in line
+
+    tagged = untagged_spend(vendor_ledgers(), vendor_site(), [entry_verdict("JE-1", EntryState.SAME)], VENDORS_NOW)
+    assert tagged.outcome is Outcome.PASS
+    assert tagged.summary == "every card charge and reimbursement carries its vendor"
+
+
+def test_a_tagged_entry_in_a_closed_period_is_no_item():
+    # Dated in a closed period but already carrying the supplier: the verdict is SAME, not CLOSED.
+    check = untagged_spend(vendor_ledgers(), vendor_site(), [entry_verdict("JE-1", EntryState.SAME)], VENDORS_NOW)
+    assert check.detail == ()
+
+
+def test_a_blank_entry_in_a_closed_period_waits_for_the_reopen_procedure():
+    check = untagged_spend(vendor_ledgers(), vendor_site(), [entry_verdict("JE-1", EntryState.CLOSED)], VENDORS_NOW)
+    (line,) = check.detail
+    assert "JE-1 submitted without its vendor Microsoft, in a closed period; waits for the reopen procedure" in line
+
+
+def test_a_half_reposted_entry_is_an_item():
+    check = untagged_spend(vendor_ledgers(), vendor_site(), [entry_verdict("JE-1", EntryState.HALF)], VENDORS_NOW)
+    (line,) = check.detail
+    assert (
+        "JE-1 has its vendor Microsoft on its lines but not in the ledger; "
+        "the repost did not finish (see /app/repost-accounting-ledger)"
+    ) in line
+
+
+def test_an_entry_naming_another_vendor_is_an_item():
+    check = untagged_spend(vendor_ledgers(), vendor_site(), [entry_verdict("JE-1", EntryState.OTHER)], VENDORS_NOW)
+    (line,) = check.detail
+    assert "JE-1 names another vendor than Microsoft; a person decides which" in line
+
+
+def test_a_traced_entry_a_person_must_decide_is_an_item_but_an_untraced_one_is_not():
+    traced = entry_verdict(
+        "JE-2",
+        group=EntryGroup.NEEDS_PERSON,
+        transaction_ids=("txn_card_ai",),
+        reason="its transactions name different vendors",
+    )
+    untraced = entry_verdict(
+        "JE-3", group=EntryGroup.NEEDS_PERSON, transaction_ids=(), reason="no Mercury transaction reaches it"
+    )
+
+    check = untagged_spend(vendor_ledgers(), vendor_site(), [traced, untraced], VENDORS_NOW)
+
+    (line,) = check.detail
+    assert "JE-2" in line
+    assert "its transactions name different vendors" in line
+    assert "JE-3" not in line
+
+
+def test_a_needs_person_entry_over_an_unlisted_name_is_not_counted_twice():
+    charge = unlisted_card_charge()
+    verdict = entry_verdict(
+        "JE-2", group=EntryGroup.NEEDS_PERSON, transaction_ids=(charge.id,), reason="the vendor is not listed"
+    )
+
+    check = untagged_spend(vendor_ledgers(charge), vendor_site(), [verdict], VENDORS_NOW)
+
+    assert check.summary == "1 item, none older than 14 days"
+    assert not any("JE-2" in line for line in check.detail)
+
+
+def test_items_older_than_the_limit_fail():
+    # txn_card_saas posted 2026-08-10; the clock is 2026-08-30, so it is 20 days old.
+    now = dt.datetime(2026, 8, 30, tzinfo=dt.UTC)
+    late = entry_verdict("JE-1", EntryState.SET)
+    fresh = entry_verdict("JE-2", EntryState.SET, transaction_ids=("txn_card_ai",))  # posted 2026-08-16: 14 days
+
+    check = untagged_spend(vendor_ledgers(), vendor_site(), [late, fresh], now)
+
+    assert check.outcome is Outcome.FAIL
+    assert check.summary == "1 of 2 items are older than 14 days"
+    assert len(check.detail) == 2
+    assert any("JE-1" in line and "20d" in line for line in check.detail)
+    assert any("JE-2" in line and "14d" in line for line in check.detail)
+
+
+def test_an_item_ages_by_its_oldest_transaction():
+    now = dt.datetime(2026, 8, 30, tzinfo=dt.UTC)
+    both = entry_verdict("JE-1", EntryState.SET, transaction_ids=("txn_card_ai", "txn_card_saas"))
+
+    check = untagged_spend(vendor_ledgers(), vendor_site(), [both], now)
+
+    assert check.outcome is Outcome.FAIL
+    assert "20d" in check.detail[0]
+
+
+def test_no_dimension_is_an_error_section():
+    check = untagged_spend(vendor_ledgers(), vendor_site(dimension_field=None), [], VENDORS_NOW)
+
+    assert check.outcome is Outcome.ERROR
+    assert "runningtab vendors install-dimension" in check.summary
+
+
+def test_a_malformed_vendors_file_is_an_error_section():
+    def run() -> Check:
+        parse_vendors("[vendors.Microsoft\n", source="vendors.toml")
+        raise AssertionError("a malformed file must not parse")
+
+    check = guarded("untagged-spend", "spend without a vendor, aged", run)
+
+    assert check.outcome is Outcome.ERROR
+    assert check.summary.startswith("could not run:")
+
+
+def test_report_places_the_vendor_section_after_uncoded_spend():
+    sections = [Check(key=name, title=name, outcome=Outcome.PASS, summary="ok") for name in "abcdef"]
+    vendor = Check(key="v", title="v", outcome=Outcome.PASS, summary="ok")
+
+    assert [c.key for c in report(*sections)] == ["a", "b", "c", "d", "webhook-subscriptions", "e", "f"]
+    assert [c.key for c in report(*sections, untagged=vendor)] == [
+        "a",
+        "b",
+        "v",
+        "c",
+        "d",
+        "webhook-subscriptions",
+        "e",
+        "f",
+    ]
