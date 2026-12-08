@@ -105,7 +105,7 @@ class MalformedResponseError(MercuryError):
     A proxy's HTML error page under a 200, a truncated body, a field that has
     moved. An error status is the same failure wearing different clothes, which
     is why this is a `MercuryError`: to a caller both mean "no answer". Typed so
-    the failure arrives as a report line -- `runningtab health` has five sections to
+    the failure arrives as a report line -- `runningtab health` has seven sections to
     print, and a `JSONDecodeError` out of the middle of one takes the other four
     with it.
     """

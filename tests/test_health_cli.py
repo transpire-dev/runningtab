@@ -1,4 +1,4 @@
-"""`runningtab health`: five named sections every time, and an exit code that means something.
+"""`runningtab health`: seven named sections every time, and an exit code that means something.
 
 The Mercury half runs the real client's parsing and the real invariant over
 the committed fixtures; only the transport is replaced. The ERPNext half runs
@@ -7,6 +7,7 @@ double, the same shape `test_cli.py` uses.
 """
 
 import datetime as dt
+import shutil
 from typing import Any
 
 import httpx2
@@ -17,7 +18,7 @@ from runningtab import cli
 from runningtab.cli import app
 from runningtab.mercury.client import BASE_URLS, MercuryClient, MercuryConfig, MercuryEnv
 from runningtab.period.fence import LOCK_FIELDS
-from tests.conftest import EXAMPLE_BOOKS, FakeRecord
+from tests.conftest import EXAMPLE_BOOKS, EXAMPLE_BOOKS_DIR, FakeRecord
 from tests.test_mercury import fixture, parse_accounts, parse_credit_accounts, parse_transactions
 
 runner = CliRunner()
@@ -27,6 +28,7 @@ SAVINGS = "7c3e8d21-4f5a-4b6c-9e0d-1a2b3c4d5e6f"
 CREDIT = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
 
 SUSPENSE = "5299 - UNCATEGORISED (needs review) - VT"
+DISPUTES = "1144 - Disputed Charges (pending resolution) - VT"
 
 # The report's clock. Fixed, because the fixture transactions are dated early
 # 2026 and the uncoded-spend check ages them: on this day the oldest uncoded
@@ -86,6 +88,8 @@ class FakeSite:
         gl_rows: _Rows | None = None,
         *,
         account: str | None = SUSPENSE,
+        pending_account: str | None = DISPUTES,
+        pending_gl_rows: _Rows | None = None,
         companies: _Names | None = None,
         closed_through: str | None = None,
         bypass_role: str | None = None,
@@ -94,6 +98,8 @@ class FakeSite:
     ) -> None:
         self.gl_rows: _Rows = gl_rows or []
         self.account = account
+        self.pending_account = pending_account
+        self.pending_gl_rows: _Rows = pending_gl_rows or []
         self.companies = ["Valley Tool Co"] if companies is None else companies
         self.closed_through = closed_through
         self.bypass_role = bypass_role
@@ -119,7 +125,8 @@ class FakeSite:
             return [{"name": wanted, "abbr": "VT"}] if wanted in self.companies else []
         if doctype == "Account":
             wanted = next(value for field, _op, value in kwargs["filters"] if field == "name")
-            return [{"name": self.account}] if self.account == wanted else []
+            known = [name for name in (self.account, self.pending_account) if name is not None]
+            return [{"name": wanted}] if wanted in known else []
         raise AssertionError(f"unexpected list({doctype!r})")
 
     def get(self, doctype: str, name: str) -> Any:
@@ -132,7 +139,8 @@ class FakeSite:
         if doctype == "Company":
             return iter([{"name": name} for name in self.companies])
         if doctype == "GL Entry":
-            return iter(self.gl_rows)
+            wanted = next(value for field, _op, value in kwargs["filters"] if field == "account")
+            return iter(self.pending_gl_rows if wanted == self.pending_account else self.gl_rows)
         if doctype == "Version":
             return iter(self.versions)
         raise AssertionError(f"unexpected iter_all({doctype!r})")
@@ -190,6 +198,7 @@ def test_every_section_is_reported_in_order(wired) -> None:
         "balance invariant",
         "uncoded spend, aged",
         "suspense contents",
+        "pending resolution, aged",
         "webhook subscription health",
         "event cursor age",
         "closed periods",
@@ -206,7 +215,7 @@ def test_a_clean_ledger_and_an_empty_suspense_account_exit_zero(wired) -> None:
     assert result.exit_code == 0, result.output
     assert "3 accounts reconcile exactly" in result.output
     assert "nothing closed yet" in result.output
-    assert "4 passed, 0 failed, 0 could not run, 2 not available" in result.output
+    assert "5 passed, 0 failed, 0 could not run, 2 not available" in result.output
 
 
 def test_the_credit_account_is_read_as_well_as_the_deposit_accounts(wired) -> None:
@@ -365,6 +374,52 @@ def test_a_suspense_account_the_site_does_not_have_is_an_error(wired) -> None:
     assert result.exit_code == 1
     assert "is not on this site" in result.output
     assert "runningtab coa apply" in result.output
+
+
+def test_a_dispute_inside_the_limit_is_listed_and_exits_zero(wired) -> None:
+    # The section ages in local days from today, not from the report's CLOCK.
+    recent = (dt.date.today() - dt.timedelta(days=8)).isoformat()
+    wired(site=FakeSite(pending_gl_rows=[gl_row(recent, 20.0, 0.0)]))
+
+    result = runner.invoke(app, ["health", "--target", "test"])
+
+    assert result.exit_code == 0, result.output
+    assert "+20.00" in result.output and "8 days" in result.output
+    assert "JE-0001" in result.output
+
+
+def test_a_dispute_past_the_limit_fails_the_command(wired) -> None:
+    # Dated relative to the real date: the section ages from today, not from CLOCK.
+    old = (dt.date.today() - dt.timedelta(days=91)).isoformat()
+    wired(site=FakeSite(pending_gl_rows=[gl_row(old, 20.0, 0.0)]))
+
+    result = runner.invoke(app, ["health", "--target", "test"])
+
+    assert result.exit_code == 1
+    assert "over the 90-day limit" in result.output
+
+
+def test_a_pending_resolution_account_the_site_does_not_have_is_an_error(wired) -> None:
+    wired(site=FakeSite(pending_account=None))
+
+    result = runner.invoke(app, ["health", "--target", "test"])
+
+    assert result.exit_code == 1
+    assert "runningtab coa apply" in result.output
+
+
+def test_a_chart_with_no_tagged_account_still_reports_the_section_and_exits_zero(wired, tmp_path) -> None:
+    books = tmp_path / "books"
+    shutil.copytree(EXAMPLE_BOOKS_DIR, books)
+    chart = books / "chart.coa"
+    chart.write_text(chart.read_text().replace("[pending-resolution]", ""))
+    wired(site=FakeSite(pending_account=None))
+
+    result = runner.invoke(app, ["--books", str(books), "health", "--target", "test"])
+
+    assert result.exit_code == 0, result.output
+    assert "pending resolution, aged" in result.output
+    assert "pending-resolution" in result.output
 
 
 def test_a_site_with_no_company_is_reported_not_crashed(wired) -> None:

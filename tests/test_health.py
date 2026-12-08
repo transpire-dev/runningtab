@@ -18,10 +18,13 @@ from runningtab.health import (
     Outcome,
     SuspenseEntry,
     check_balance_invariant,
+    check_pending_resolution,
     check_suspense,
     event_cursor_age,
     exit_code,
     guarded,
+    no_pending_resolution_account,
+    pending_resolution_contents,
     read_suspense_entries,
     reconcile,
     render,
@@ -362,6 +365,106 @@ def test_the_suspense_account_document_name_is_erpnexts_own():
     )
 
 
+# --- pending resolution ---------------------------------------------------
+
+AS_OF = dt.date(2026, 12, 7)
+DISPUTES = "1144 - Disputed Charges (pending resolution) - T"
+
+
+def dispute(posted: str, amount: str, voucher: str = "ACC-JV-1") -> SuspenseEntry:
+    return SuspenseEntry(
+        posting_date=dt.date.fromisoformat(posted),
+        creation=f"{posted} 09:00:00",
+        amount=Decimal(amount),
+        voucher_type="Journal Entry",
+        voucher_no=voucher,
+        remarks="",
+    )
+
+
+def test_an_empty_pending_resolution_account_passes():
+    check = check_pending_resolution(suspense_state([], AS_OF), DISPUTES)
+
+    assert check.outcome is Outcome.PASS
+    assert check.key == "pending-resolution"
+    assert check.title == "pending resolution, aged"
+
+
+def test_an_open_dispute_inside_the_limit_passes_and_is_listed():
+    state = suspense_state([dispute("2026-12-03", "20.00")], AS_OF)
+
+    check = check_pending_resolution(state, DISPUTES)
+
+    assert check.outcome is Outcome.PASS
+    assert "+20.00" in check.summary and "4 days" in check.summary
+    assert any("ACC-JV-1" in line for line in check.detail)
+
+
+def test_ninety_days_passes_and_ninety_one_fails():
+    at_limit = check_pending_resolution(suspense_state([dispute("2026-09-08", "20.00")], AS_OF), DISPUTES)
+    past = check_pending_resolution(suspense_state([dispute("2026-09-07", "20.00")], AS_OF), DISPUTES)
+
+    assert at_limit.outcome is Outcome.PASS
+    assert past.outcome is Outcome.FAIL
+    assert "over the 90-day limit" in past.summary
+    assert any("ACC-JV-1" in line for line in past.detail)
+
+
+def test_two_open_disputes_are_both_listed_and_aged_from_the_older():
+    entries = [dispute("2026-11-01", "20.00", "ACC-JV-1"), dispute("2026-12-01", "35.00", "ACC-JV-2")]
+
+    check = check_pending_resolution(suspense_state(entries, AS_OF), DISPUTES)
+
+    assert check.outcome is Outcome.PASS
+    assert "+55.00" in check.summary and "36 days" in check.summary
+    assert len([line for line in check.detail if "ACC-JV" in line]) == 2
+
+
+def test_a_refunded_dispute_leaves_the_account_empty():
+    entries = [dispute("2026-11-01", "20.00"), dispute("2026-11-20", "-20.00", "ACC-JV-2")]
+
+    check = check_pending_resolution(suspense_state(entries, AS_OF), DISPUTES)
+
+    assert check.outcome is Outcome.PASS
+    assert check.detail == ()
+
+
+def test_a_credit_balance_is_listed_with_its_sign_and_aged():
+    # A refund coded here whose charge was not.
+    check = check_pending_resolution(suspense_state([dispute("2026-09-01", "-20.00")], AS_OF), DISPUTES)
+
+    assert check.outcome is Outcome.FAIL
+    assert "-20.00" in check.summary
+    assert any("-20.00" in line and "ACC-JV-1" in line for line in check.detail)
+
+
+def test_a_tagged_account_missing_from_the_site_is_an_error():
+    site = FakeSite(account=None)
+
+    check = pending_resolution_contents(site, "Transpire LLC", DISPUTES, AS_OF)
+
+    assert check.outcome is Outcome.ERROR
+    assert "not on this site" in check.summary
+    assert "coa apply" in " ".join(check.detail)
+
+
+def test_the_pending_resolution_read_pages_the_ledger_for_the_tagged_account():
+    site = FakeSite(account=DISPUTES, rows=[gl_row("2026-12-03", 20.0, 0.0)])
+
+    check = pending_resolution_contents(site, "Transpire LLC", DISPUTES, AS_OF)
+
+    assert check.outcome is Outcome.PASS
+    assert ["account", "=", DISPUTES] in site.filters[0]
+
+
+def test_a_chart_with_no_tagged_account_passes_and_says_so():
+    check = no_pending_resolution_account()
+
+    assert check.outcome is Outcome.PASS
+    assert check.key == "pending-resolution"
+    assert "pending-resolution" in check.summary
+
+
 # --- the report -----------------------------------------------------------
 
 
@@ -369,11 +472,12 @@ def passing(key: str) -> Check:
     return Check(key=key, title=key, outcome=Outcome.PASS, summary="fine")
 
 
-def test_the_report_is_always_six_sections_in_one_order():
+def test_the_report_is_always_seven_sections_in_one_order():
     checks = report(
         passing("balance-invariant"),
         passing("uncoded-spend"),
         passing("suspense-contents"),
+        passing("pending-resolution"),
         passing("event-cursor-age"),
         passing("closed-periods"),
     )
@@ -382,6 +486,7 @@ def test_the_report_is_always_six_sections_in_one_order():
         "balance-invariant",
         "uncoded-spend",
         "suspense-contents",
+        "pending-resolution",
         "webhook-subscriptions",
         "event-cursor-age",
         "closed-periods",

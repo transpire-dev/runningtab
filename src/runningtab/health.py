@@ -1,4 +1,4 @@
-"""Whether the books are actually current: six checks and one exit code.
+"""Whether the books are actually current: seven checks and one exit code.
 
 The books integration's likeliest failure is not a crash, it is silence -- a
 webhook Mercury disabled after repeated delivery failures, a cursor that
@@ -8,7 +8,7 @@ that looks fine and is wrong, and none of them raises anything. This module is
 the thing that looks.
 
 Everything here returns data; `runningtab.cli` prints it and picks the exit code.
-Five of the six checks run today. Webhook health needs a webhook the ingest has
+Five of the seven checks run today. Webhook health needs a webhook the ingest has
 not registered, and the cursor check needs the ingest's state on the machine
 running the report; each says so rather than passing vacuously -- a check that
 reports success because it did not run is worse than no check at all.
@@ -398,21 +398,90 @@ def check_suspense(state: SuspenseState, account: str) -> Check:
             outcome=Outcome.PASS,
             summary=f"{account} is empty ({state.entry_count} historical entries, all cleared)",
         )
-    detail = [f"  open since {state.open_since} ({state.age_days} days)"]
-    for entry in state.outstanding:
-        remarks = entry.remarks.strip().replace("\n", " ")
-        if len(remarks) > 80:
-            remarks = remarks[:77] + "..."
-        detail.append(
-            f"  {entry.posting_date} {_amount(entry.amount):>14}  {entry.voucher_type} {entry.voucher_no}"
-            + (f"  {remarks}" if remarks else "")
-        )
     return Check(
         key="suspense-contents",
         title=title,
         outcome=Outcome.FAIL,
         summary=f"{_amount(state.balance)} sitting in {account}, oldest {state.age_days} days",
-        detail=tuple(detail),
+        detail=_outstanding_lines(state),
+    )
+
+
+def _outstanding_lines(state: SuspenseState) -> tuple[str, ...]:
+    """When the open run began and each entry in it, as report lines.
+
+    Shared by every check that ages a ledger account, so a person reads the
+    same line for an entry whichever section lists it.
+    """
+    lines = [f"  open since {state.open_since} ({state.age_days} days)"]
+    for entry in state.outstanding:
+        remarks = entry.remarks.strip().replace("\n", " ")
+        if len(remarks) > 80:
+            remarks = remarks[:77] + "..."
+        lines.append(
+            f"  {entry.posting_date} {_amount(entry.amount):>14}  {entry.voucher_type} {entry.voucher_no}"
+            + (f"  {remarks}" if remarks else "")
+        )
+    return tuple(lines)
+
+
+# --- pending resolution ---------------------------------------------------
+
+# How long a contested charge may sit in the pending-resolution account. A
+# dispute with the card issuer takes weeks, so an open balance is expected and
+# listed; one still open after a quarter has been forgotten, not worked.
+PENDING_RESOLUTION_LIMIT_DAYS = 90
+_PENDING_RESOLUTION_KEY = "pending-resolution"
+_PENDING_RESOLUTION_TITLE = "pending resolution, aged"
+
+
+def check_pending_resolution(
+    state: SuspenseState, account: str, *, limit_days: int = PENDING_RESOLUTION_LIMIT_DAYS
+) -> Check:
+    """An open balance passes while it is young and fails once it is older than `limit_days`.
+
+    The same ledger read and ageing as the suspense check, a different rule:
+    there an open balance is unfinished bookkeeping, here it is a charge the
+    company is contesting and is waiting on someone else to settle. A credit
+    balance is aged the same way: it is a refund coded here whose charge was
+    not, and just as much someone's to resolve.
+    """
+    if state.is_empty:
+        return Check(
+            key=_PENDING_RESOLUTION_KEY,
+            title=_PENDING_RESOLUTION_TITLE,
+            outcome=Outcome.PASS,
+            summary=f"{account} is empty ({state.entry_count} historical entries, all cleared)",
+        )
+    held = f"{state.balance:+,.2f} in {account}"
+    if state.age_days > limit_days:
+        return Check(
+            key=_PENDING_RESOLUTION_KEY,
+            title=_PENDING_RESOLUTION_TITLE,
+            outcome=Outcome.FAIL,
+            summary=f"{held}, open {state.age_days} days, over the {limit_days}-day limit",
+            detail=_outstanding_lines(state),
+        )
+    return Check(
+        key=_PENDING_RESOLUTION_KEY,
+        title=_PENDING_RESOLUTION_TITLE,
+        outcome=Outcome.PASS,
+        summary=f"{held}, open {state.age_days} days",
+        detail=_outstanding_lines(state),
+    )
+
+
+def no_pending_resolution_account() -> Check:
+    """The chart tags no account `pending-resolution`, so there is nothing to age.
+
+    A pass, not a skip: a chart that holds no disputes is a complete state,
+    and `--strict` would count a skip as a failure.
+    """
+    return Check(
+        key=_PENDING_RESOLUTION_KEY,
+        title=_PENDING_RESOLUTION_TITLE,
+        outcome=Outcome.PASS,
+        summary="the chart tags no account pending-resolution; nothing to age",
     )
 
 
@@ -701,10 +770,29 @@ def suspense_contents(client: Any, company: str, account: str, as_of: dt.date) -
     return check_suspense(suspense_state(entries, as_of), account)
 
 
-def report(balance: Check, uncoded: Check, suspense: Check, cursor: Check, closed_periods: Check) -> list[Check]:
-    """The six sections, in the one order the report ever prints them.
+def pending_resolution_contents(client: Any, company: str, account: str, as_of: dt.date) -> Check:
+    """What is in the pending-resolution account, and how long it has been there."""
+    if not client.list("Account", fields=["name"], filters=[["name", "=", account]], limit=1):
+        return Check(
+            key=_PENDING_RESOLUTION_KEY,
+            title=_PENDING_RESOLUTION_TITLE,
+            outcome=Outcome.ERROR,
+            summary=f"{account} is not on this site",
+            detail=wrapped(
+                "the chart tags this account pending-resolution; run `runningtab coa apply` so disputed charges "
+                "have somewhere to land"
+            ),
+        )
+    entries = read_suspense_entries(client, company, account)
+    return check_pending_resolution(suspense_state(entries, as_of), account)
 
-    Assembled here rather than in the CLI so that "all six, always, in this
+
+def report(
+    balance: Check, uncoded: Check, suspense: Check, pending: Check, cursor: Check, closed_periods: Check
+) -> list[Check]:
+    """The seven sections, in the one order the report ever prints them.
+
+    Assembled here rather than in the CLI so that "all seven, always, in this
     order" is a property of the report and not of one call site. Arithmetic
     first, then what the arithmetic cannot see, then whether a closed
     quarter is still closed.
@@ -713,6 +801,7 @@ def report(balance: Check, uncoded: Check, suspense: Check, cursor: Check, close
         balance,
         uncoded,
         suspense,
+        pending,
         webhook_subscription_placeholder(),
         cursor,
         closed_periods,

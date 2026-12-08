@@ -59,6 +59,7 @@ from runningtab.chart import (
     load_chart_entries,
     parse_chart,
     parse_defaults,
+    pending_resolution_account,
     suspense_account,
 )
 from runningtab.coa import Context, PlanChangedError, PruneOutcome
@@ -1025,6 +1026,17 @@ def _suspense_check(books: Books, target: Target, company: str | None) -> health
         return health.suspense_contents(client, resolved, account, dt.date.today())
 
 
+def _pending_resolution_check(books: Books, target: Target, company: str | None) -> health.Check:
+    """As `_suspense_check`, for the account the chart tags `pending-resolution`, if it tags one."""
+    wanted = pending_resolution_account(load_chart_entries(books.chart_path))
+    if wanted is None:
+        return health.no_pending_resolution_account()
+    with Client(site_config(books.site, target, readonly=True)) as client:
+        resolved = company or coa.sole_company(client)
+        account = health.suspense_account_name(wanted.number, wanted.name, company_abbr(client, resolved))
+        return health.pending_resolution_contents(client, resolved, account, dt.date.today())
+
+
 @app.command("health")
 def health_report(
     ctx: typer.Context,
@@ -1052,7 +1064,7 @@ def health_report(
 ) -> None:
     """Say whether the books are actually current, and exit non-zero when they are not.
 
-    Six sections. Webhook health is not available until a webhook is
+    Seven sections. Webhook health is not available until a webhook is
     registered, and the cursor check is not available on a machine with no
     ingest state; both report that rather than passing vacuously -- a green
     report from a check that never ran is the failure mode this command exists
@@ -1075,6 +1087,11 @@ def health_report(
         health.guarded("balance-invariant", "balance invariant", lambda: health.check_balance_invariant(bank())),
         health.guarded("uncoded-spend", "uncoded spend, aged", lambda: health.uncoded_spend(bank(), now)),
         health.guarded("suspense-contents", "suspense contents", lambda: _suspense_check(books, target, company)),
+        health.guarded(
+            "pending-resolution",
+            "pending resolution, aged",
+            lambda: _pending_resolution_check(books, target, company),
+        ),
         health.guarded("event-cursor-age", "event cursor age", lambda: _cursor_check(books, target)),
         health.guarded(
             "closed-periods",
