@@ -124,6 +124,32 @@ Account carrying an account type and the no-bank-line flag
       (tag (flag_tag)))))
 
 ====================
+Account carrying the pending-resolution flag alone
+====================
+
+    1144 Disputed Charges (pending resolution) [pending-resolution]
+
+---
+
+(source_file
+  (account_line number: (number) name: (account_name)
+    (tag_list (tag (flag_tag)))))
+
+====================
+Account carrying an account type and the pending-resolution flag
+====================
+
+    1144 Disputed Charges [Receivable, pending-resolution]
+
+---
+
+(source_file
+  (account_line number: (number) name: (account_name)
+    (tag_list
+      (tag (type_tag))
+      (tag (flag_tag)))))
+
+====================
 Account name containing punctuation the format allows (&, /, (), en dash, $, comma)
 ====================
 

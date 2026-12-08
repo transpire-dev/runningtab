@@ -83,16 +83,18 @@ module.exports = grammar({
     root_tag: ($) => seq("root", ":", field("value", $.identifier)),
 
     // A reserved word of ours rather than one of ERPNext's account types --
-    // today only `no-bank-line`, which says the account is reached solely by
+    // today `no-bank-line`, which says the account is reached solely by
     // a period-end or adjustment journal, so `runningtab mercury categories`
-    // offers no category for it. Listed literally, and before `type_tag`:
+    // offers no category for it, and `pending-resolution`, which marks the
+    // one account holding charges the company is contesting. Listed
+    // literally, and before `type_tag`:
     // the hyphen already puts it outside `type_tag`'s character set, but an
     // account type is a name ERPNext chose and these are not, so a reader
     // (and the highlighter) should be able to tell them apart. Written as a
     // regex, like `type_tag`, so it lexes as one named leaf token; the
     // lexer's longest-match rule is what keeps `type_tag` from taking the
-    // leading "no" and leaving "-bank-line" unparsed.
-    flag_tag: ($) => /no-bank-line/,
+    // leading "no" (or "pending") and leaving the rest unparsed.
+    flag_tag: ($) => /no-bank-line|pending-resolution/,
 
     // An ERPNext account type: free words with internal spaces but no
     // commas or brackets ("Fixed Asset", "Accumulated Depreciation",
