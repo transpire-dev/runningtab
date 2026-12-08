@@ -37,11 +37,15 @@ from runningtab.mercury.entries import (
     EntryState,
     EntryVerdict,
     apply_entry_vendors,
+    classify_entries,
     half_done,
     repost_refusals,
 )
 from runningtab.mercury.posting import JOURNAL_ENTRY
+from runningtab.mercury.session import read_vendor_site
+from runningtab.period.lock import read_lock
 from runningtab.site import is_test_site
+from runningtab.vendors import parse_vendors
 from tests.conftest import live_books, require_live_target
 
 pytestmark = pytest.mark.live_runningtab
@@ -120,13 +124,14 @@ def submitted_entry(admin, company) -> Iterator[str]:
 # `AccountsController.repost_accounting_entries` (controllers/accounts_controller.py:3461-3467).
 # Its `status` (repost_accounting_ledger.py:38-40) is set to "Queued" when the
 # job is enqueued (:237) and "In Progress" while it runs (:308), then to a
-# final state (:349, `_derive_status` :357). The job runs on queue `long` with
-# a 1500 s timeout (`_enqueue_repost`, :247-262).
+# final state (:349, `_derive_status` :357). A rehearsal on this site wrote
+# the entry and finished its repost in 44 s, so five minutes is ample both for
+# `half_done` and before the cleanup cancels.
 REPOST_LEDGER = "Repost Accounting Ledger"
 REPOST_ITEMS = "Repost Accounting Ledger Items"
 REPOST_PENDING = frozenset({"", "Queued", "In Progress"})
-REPOST_WAIT_S = 1800.0
-REPOST_POLL_S = 30.0
+REPOST_WAIT_S = 300.0
+REPOST_POLL_S = 10.0
 
 
 def _pending_reposts(admin: Client, entry: str) -> list[str]:
@@ -181,9 +186,9 @@ def _amounts(rows: list[dict]) -> list[tuple[str, Decimal, Decimal]]:
     return sorted((str(r["account"]), Decimal(str(r["debit"])), Decimal(str(r["credit"]))) for r in rows)
 
 
-# The suite's 180 s timeout covers teardown too: `half_done` may wait 1800 s
-# for the repost, and `_take_back` up to 1800 s more before cancelling.
-@pytest.mark.timeout(2 * REPOST_WAIT_S + 300)
+# The suite's 180 s timeout covers teardown too: `half_done` may wait 300 s
+# for the repost, and `_take_back` up to 300 s more before cancelling.
+@pytest.mark.timeout(2 * REPOST_WAIT_S + 100)
 def test_a_vendor_written_on_a_submitted_entry_reaches_its_ledger_rows_unchanged(
     admin, company, supplier, submitted_entry
 ) -> None:
@@ -211,9 +216,21 @@ def test_a_vendor_written_on_a_submitted_entry_reaches_its_ledger_rows_unchanged
     )
     writes = apply_entry_vendors(admin, [verdict], field, company=company)
     assert [write.result for write in writes] == [WRITTEN]
-    assert half_done(admin, writes, field) == []
+    assert half_done(admin, writes, field, timeout_s=REPOST_WAIT_S, poll_s=REPOST_POLL_S) == []
 
     after = _live_rows(admin, submitted_entry, field)
     assert len(after) == len(before)
     assert _amounts(after) == _amounts(before)
     assert all(row[field] == supplier for row in after)
+
+    # The plan's joined reads on a real site: the entry's lines come back
+    # once each, in the entry's order, with the entry's own `modified`.
+    doc = admin.get(JOURNAL_ENTRY, submitted_entry)
+    site = read_vendor_site(admin, parse_vendors("", source="vendors.toml"), own_account_ids=())
+    verdicts = classify_entries(admin, [], site, read_lock(admin, company), own_account_ids=(), company=company)
+    (planned,) = [verdict for verdict in verdicts if verdict.journal_entry == submitted_entry]
+    ordered = sorted(doc["accounts"], key=lambda line: int(line["idx"]))
+    assert [(name, account) for name, account, _ in planned.lines] == [
+        (str(line["name"]), str(line["account"])) for line in ordered
+    ]
+    assert planned.modified == str(doc["modified"])

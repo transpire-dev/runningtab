@@ -93,6 +93,8 @@ from runningtab.mercury.entries import (
     DID_NOT_LAND,
     NOT_WRITTEN,
     NOT_WRITTEN_WHEN_READ,
+    OUTCOME_UNKNOWN,
+    REPOST_QUEUED,
     WRITTEN,
     EntryGroup,
     EntryState,
@@ -2785,15 +2787,26 @@ def vendors_backfill_entries(
     ] = False,
     yes: YesOption = False,
     company: CompanyOption = None,
+    wait: Annotated[
+        float,
+        typer.Option(
+            "--wait",
+            metavar="SECONDS",
+            min=0,
+            help="How long --apply waits for ERPNext's repost of the written entries.",
+        ),
+    ] = 300.0,
 ) -> None:
     """Put the vendor on Journal Entries already submitted, as an administrator.
 
     Prints a plan that accounts for every submitted entry: a vendor to set,
     blank on purpose, or needs a person. With --apply it writes the vendor on
-    the entries shown as `set` and nothing else, then waits for ERPNext's
-    repost and checks that each entry's ledger rows carry the vendor with every
-    account and amount unchanged. An entry whose repost did not finish is
-    named with the desk page to look at, and the command exits 1.
+    the entries shown as `set` and nothing else, then waits up to --wait
+    seconds for ERPNext's repost and checks that each entry's ledger rows
+    carry the vendor with every account and amount unchanged. An entry whose
+    repost has not run by then is named as still queued; one the repost left
+    wrong is named with the desk page to look at. Either way the command
+    exits 1.
 
     Reads every Mercury transaction, so an entry is never judged from part of
     the bank's history. An entry in a closed period is listed and left.
@@ -2815,7 +2828,7 @@ def vendors_backfill_entries(
         writes, stopped, unknown = _write_entries(client, to_set, field, resolved)
         # Even after a stop: reads may still work, and the check is the only
         # thing that proves the repost kept every account and amount.
-        checked = _check_entries(client, writes, field, config.url)
+        checked = _check_entries(client, writes, field, config.url, wait_s=wait)
         if unknown is not None:
             typer.echo(f"outcome unknown: {unknown.verdict.journal_entry}; its ledger rows as read before the write:")
             _print_rows_before(unknown)
@@ -2859,13 +2872,24 @@ def _write_entries(
     """
     writes: list[EntryWrite] = []
     unknown: EntryWrite | None = None
+    # The entry whose write is on its way, with its rows as read just before.
+    in_flight: list[EntryWrite] = []
     try:
         for verdict in to_set:
-            (write,) = apply_entry_vendors(client, [verdict], field, company=company)
+            in_flight.clear()
+            try:
+                (write,) = apply_entry_vendors(client, [verdict], field, company=company, sending=in_flight.append)
+            except KeyboardInterrupt:
+                _print_interrupted(verdict, in_flight, writes)
+                # Re-raised, so the command ends as any interrupted command does.
+                raise
             writes.append(write)
             name = verdict.journal_entry
             if write.result == WRITTEN:
                 typer.echo(f"  written  {name}")
+                # On screen now, whatever happens next: a later plan run shows
+                # whether the vendor landed, not whether an amount moved.
+                _print_rows_before(write)
             elif write.result.endswith("; left"):
                 typer.echo(f"  left  {name}  {write.result.removesuffix('; left')}")
             elif may_still_land(write):
@@ -2890,7 +2914,24 @@ def _write_entries(
     return writes, True, unknown
 
 
-def _check_entries(client: Client, writes: list[EntryWrite], field: str, site_url: str) -> bool:
+def _print_interrupted(verdict: EntryVerdict, in_flight: list[EntryWrite], writes: list[EntryWrite]) -> None:
+    """What an interrupt during the writes left: the entry in flight, and what was written before it.
+
+    Each written entry's rows were printed with its `written` line. An entry
+    whose rows were read was about to be sent or was sent, so its outcome is
+    unknown; one interrupted before that read had nothing sent.
+    """
+    name = verdict.journal_entry
+    if in_flight:
+        typer.echo(f"interrupted: {OUTCOME_UNKNOWN} for {name}; its ledger rows as read before the write:")
+        _print_rows_before(in_flight[0])
+    else:
+        typer.echo(f"interrupted: {name} was not written; nothing had been sent for it")
+    done = [write.verdict.journal_entry for write in writes if write.result == WRITTEN]
+    typer.echo(f"written before it, not checked: {', '.join(done) or 'none'}; run the plan again")
+
+
+def _check_entries(client: Client, writes: list[EntryWrite], field: str, site_url: str, *, wait_s: float) -> bool:
     """Wait for the repost of every written entry and print what it left; True when all are done.
 
     A write that may still land is watched too. When the check cannot read
@@ -2901,7 +2942,7 @@ def _check_entries(client: Client, writes: list[EntryWrite], field: str, site_ur
     if not done:
         return True
     try:
-        unfinished = half_done(client, done, field)
+        unfinished = half_done(client, done, field, timeout_s=wait_s)
     except (FrappeError, httpx2.TransportError) as exc:
         typer.echo(f"could not check the written entries: {_site_failure(exc)}")
         _print_unconfirmed(done)
@@ -2911,22 +2952,33 @@ def _check_entries(client: Client, writes: list[EntryWrite], field: str, site_ur
         _print_unconfirmed(done)
         # Re-raised, so the command ends as any interrupted command does.
         raise
-    landed_not = [(write, why) for write, why in unfinished if why.startswith(DID_NOT_LAND)]
-    half = [(write, why) for write, why in unfinished if not why.startswith(DID_NOT_LAND)]
     if not unfinished:
         typer.echo("every written entry's ledger rows carry the vendor")
         return True
+    _print_unfinished(unfinished, site_url)
+    return False
+
+
+def _print_unfinished(unfinished: list[tuple[EntryWrite, str]], site_url: str) -> None:
+    """The entries the check could not confirm, grouped by what is known of each."""
+    landed_not = [(write, why) for write, why in unfinished if why.startswith(DID_NOT_LAND)]
+    queued = [(write, why) for write, why in unfinished if why.startswith(REPOST_QUEUED)]
+    half = [(write, why) for write, why in unfinished if not why.startswith((DID_NOT_LAND, REPOST_QUEUED))]
     if landed_not:
         # Their rows as read before were printed when the write was reported.
         typer.echo(f"not landed: {len(landed_not)}")
         for write, why in landed_not:
             typer.echo(f"  not landed  {write.verdict.journal_entry}  {why}")
+    if queued:
+        typer.echo(f"repost still queued: {len(queued)}")
+        for write, why in queued:
+            typer.echo(f"  queued  {write.verdict.journal_entry}  {why}")
+            _print_rows_before(write)
     if half:
         typer.echo(f"half done: {len(half)}")
         for write, why in half:
             typer.echo(f"  half  {write.verdict.journal_entry}  {why}  {_repost_desk(site_url)}")
             _print_rows_before(write)
-    return False
 
 
 def _print_unconfirmed(done: list[EntryWrite]) -> None:
