@@ -815,7 +815,7 @@ def test_a_missing_person_does_not_hide_the_entrys_own_problem():
     check = untagged_spend(vendor_ledgers(repaid), vendor_site(), [verdict], VENDORS_NOW)
 
     assert check.summary == "2 items, none older than 14 days"
-    assert any("person not in [people]: Member Two" in line for line in check.detail)
+    assert any("no `[[person]]` table for this id: Member Two" in line for line in check.detail)
     assert any("JE-2 needs a person: its transactions name different vendors" in line for line in check.detail)
 
 
