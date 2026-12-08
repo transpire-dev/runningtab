@@ -17,8 +17,8 @@ entry's vendor is changed it reposts those rows in a background job. That job
 can fail, leaving the lines saying one thing and the ledger another, which is
 what `EntryState.HALF` reports.
 
-Requests for N submitted entries and R reconciled Bank Transactions carrying a
-Mercury id: one paged read of the entries, one `get` per entry for its lines,
+Requests for N submitted entries and R reconciled Bank Transactions: one paged
+read of the entries, one `get` per entry for its lines,
 one paged read of reconciled Bank Transactions and one `get` each for its
 payment rows, and one paged read of every live Journal Entry GL row -- that is
 N + R `get`s plus three paged reads, whatever N is. With no vendor dimension on
@@ -106,7 +106,7 @@ def classify_entries(
             order_by=PAGE_ORDER,
         )
     )
-    reached = _reached_by_bank_lines(ledger)
+    reached, untraceable = _reached_by_bank_lines(ledger)
     ledger_rows = _live_ledger_rows(ledger, field) if field is not None else {}
     verdicts = []
     for entry in entries:
@@ -115,7 +115,7 @@ def classify_entries(
         lines = tuple(_row(line, field) for line in doc.get("accounts") or ())
         ids = {*reached.get(name, ()), *([str(entry[TRANSACTION_ID_FIELD])] if entry.get(TRANSACTION_ID_FIELD) else [])}
         posting_date = dt.date.fromisoformat(str(entry["posting_date"]))
-        group, supplier, reason = _group(sorted(ids), known, site, own)
+        group, supplier, reason = _group(sorted(ids), untraceable.get(name, []), known, site, own)
         rows_of_entry = tuple(ledger_rows.get(name, ()))
         state = _state(lines, rows_of_entry, supplier, posting_date, lock) if supplier is not None else None
         verdicts.append(
@@ -141,28 +141,35 @@ def _row(row: dict[str, Any], field: str | None) -> tuple[str, str, str]:
     return str(row.get("name") or ""), str(row.get("account") or ""), vendor
 
 
-def _reached_by_bank_lines(ledger: Ledger) -> dict[str, list[str]]:
-    """Entry name -> the Mercury ids of the reconciled Bank Transactions matched to it.
+def _reached_by_bank_lines(ledger: Ledger) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """For each entry, the Mercury ids of the reconciled Bank Transactions matched to it, and the ones without an id.
 
     The match lives in a Bank Transaction's `payment_entries` child table,
     which a field list cannot return, so each reconciled row is read whole.
-    A row with no Mercury id names no transaction and is not read.
+    A row with no Mercury id did not come from the sync -- a hand import, a
+    statement upload -- so the money it moved is unknown, and an entry it is
+    matched to cannot be traced whatever else reaches it.
     """
     reached: dict[str, list[str]] = {}
+    untraceable: dict[str, list[str]] = {}
     for row in ledger.iter_all(
         BANK_TRANSACTION,
         fields=["name", TRANSACTION_ID_FIELD],
         filters=[["status", "=", RECONCILED]],
         order_by=PAGE_ORDER,
     ):
+        bank_line = str(row["name"])
         transaction_id = row.get(TRANSACTION_ID_FIELD)
-        if not transaction_id:
-            continue
-        doc = ledger.get(BANK_TRANSACTION, str(row["name"]))
+        doc = ledger.get(BANK_TRANSACTION, bank_line)
         for payment in doc.get("payment_entries") or ():
-            if payment.get("payment_document") == JOURNAL_ENTRY and payment.get("payment_entry"):
-                reached.setdefault(str(payment["payment_entry"]), []).append(str(transaction_id))
-    return reached
+            if payment.get("payment_document") != JOURNAL_ENTRY or not payment.get("payment_entry"):
+                continue
+            entry = str(payment["payment_entry"])
+            if transaction_id:
+                reached.setdefault(entry, []).append(str(transaction_id))
+            else:
+                untraceable.setdefault(entry, []).append(bank_line)
+    return reached, untraceable
 
 
 def _live_ledger_rows(ledger: Ledger, field: str) -> dict[str, list[tuple[str, str, str]]]:
@@ -179,9 +186,17 @@ def _live_ledger_rows(ledger: Ledger, field: str) -> dict[str, list[tuple[str, s
 
 
 def _group(
-    ids: list[str], known: dict[str, Transaction], site: VendorSite, own: set[str]
+    ids: list[str], untraceable: list[str], known: dict[str, Transaction], site: VendorSite, own: set[str]
 ) -> tuple[EntryGroup, str | None, str]:
-    """The group, the Supplier for a `VENDOR` entry, and the reason."""
+    """The group, the Supplier for a `VENDOR` entry, and the reason.
+
+    `untraceable` names the reconciled bank lines with no Mercury id matched
+    to the entry; any one of them sends it to a person, even when its own id
+    names a listed vendor.
+    """
+    if untraceable:
+        reason = "; ".join(f"bank line {line} has no Mercury transaction" for line in sorted(untraceable))
+        return EntryGroup.NEEDS_PERSON, None, reason
     if not ids:
         return EntryGroup.NEEDS_PERSON, None, UNTRACED
     missing = [transaction_id for transaction_id in ids if transaction_id not in known]
@@ -227,17 +242,21 @@ def _state(
     """Where a `VENDOR` entry stands, in this order.
 
     Fully tagged is checked first, so a done entry in a closed period reads as
-    done. With no GL rows read -- no vendor dimension, or none found -- an
-    entry is never fully tagged: its ledger cannot be shown to agree.
+    done. With no GL rows read an entry is never fully tagged: its ledger
+    cannot be shown to agree. With no vendor dimension its lines read blank,
+    so it is never tagged either.
     """
     line_values = [value for _, _, value in lines]
     row_values = [value for _, _, value in ledger_rows]
-    lines_tagged = all(value == supplier for value in line_values)
+    lines_tagged = bool(line_values) and all(value == supplier for value in line_values)
     if lines_tagged and row_values and all(value == supplier for value in row_values):
         return EntryState.SAME
     if any(value and value != supplier for value in [*line_values, *row_values]):
         return EntryState.OTHER
-    if lines_tagged and any(value != supplier for value in row_values):
+    # Tagged lines with no live GL rows at all is HALF too: a submitted entry
+    # always has ledger rows, so their absence is an exception for a person,
+    # and calling it SET would plan a write that changes nothing, every run.
+    if lines_tagged:
         return EntryState.HALF
     if lock.closed_through is not None and posting_date <= lock.closed_through:
         return EntryState.CLOSED
