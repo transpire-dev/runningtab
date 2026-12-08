@@ -256,7 +256,7 @@ def test_a_row_repeated_inside_one_page_is_read_once():
 
 def test_a_two_hundred_that_is_not_json_is_a_typed_error():
     # A proxy's HTML error page under a 200, or a truncated body. The health
-    # report has five sections to print; an unreadable body has to become one
+    # report has seven sections to print; an unreadable body has to become one
     # of them rather than a JSONDecodeError out of the middle of the command.
     def handler(request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(200, text="<html>gateway timeout</html>")
