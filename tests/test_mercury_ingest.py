@@ -1414,7 +1414,17 @@ def test_two_bank_lines_for_one_transaction_is_an_attention_line_not_a_failed_ru
     ctx = _vendor_ctx(posting_ctx, ledger)
     run_snapshot(mercury, ledger, ctx, state, now=NOW)
     twin = dict(bank_rows(site)["txn_card_saas"])
+    (original,) = [
+        key
+        for (doctype, key), doc in site.documents.items()
+        if doctype == "Bank Transaction" and doc["mercury_transaction_id"] == "txn_card_saas"
+    ]
     site.documents[("Bank Transaction", "BT-TWIN")] = twin
     report = run_sync(mercury, ledger, ctx, state, now=NOW)
     assert report.awaiting_party == []
-    assert any(owner == "vendors" and "more than one document" in reason for owner, reason in report.attention)
+    (line,) = [reason for owner, reason in report.attention if owner == "vendors" and "more than one" in reason]
+    assert "txn_card_saas" in line
+    assert f"{original}, BT-TWIN" in line
+    assert "one of them has to go" in line
+    # The rest of the run completed: every other transaction still has its row.
+    assert set(bank_rows(site)) >= SETTLED - {"txn_card_saas"}

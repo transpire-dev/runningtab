@@ -615,9 +615,8 @@ def report_vendors(
     read of the Bank Transactions; a books directory with no `vendors.toml`
     has no vendor site and makes no request here.
 
-    A transaction with two Bank Transactions cannot be counted, and the sweep
-    has already said so for the posting; here it only means the count is
-    unknown, which is reported rather than failing the run.
+    A transaction with two Bank Transactions gets a party on neither; it is
+    reported here, by name, so a person can remove one.
     """
     site = ctx.vendor_site
     if site is None:
@@ -625,12 +624,17 @@ def report_vendors(
     own = list(own_account_ids)
     report.attention.extend(("vendors", problem) for problem in site.problems)
     report.unlisted = unlisted(transactions, site.vendors, now, own_account_ids=own)
-    try:
-        changes = plan_bank_parties(transactions, bank_transaction_rows(ledger), site, own_account_ids=own)
-    except PostingError as exc:
-        report.attention.append(("vendors", f"bank lines awaiting a party could not be counted: {exc}"))
-        return
+    changes = plan_bank_parties(transactions, bank_transaction_rows(ledger), site, own_account_ids=own)
     report.awaiting_party = [change.bank_transaction for change in changes if change.action is PartyAction.SET]
+    report.attention.extend(
+        (
+            "vendors",
+            f"{change.transaction_id} has more than one Bank Transaction ({change.bank_transaction}); "
+            "one of them has to go before its party can be set",
+        )
+        for change in changes
+        if change.action is PartyAction.DUPLICATE
+    )
 
 
 def fetch_receipts(
