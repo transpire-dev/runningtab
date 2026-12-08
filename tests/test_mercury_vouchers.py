@@ -282,6 +282,27 @@ def test_a_payee_booked_to_different_accounts_proposes_nothing(posting_ctx, ledg
     assert LATER not in report.handled_in_ledger
 
 
+def test_a_disputed_charge_is_no_precedent_for_the_payee(posting_ctx, ledger, site) -> None:
+    # Contesting one charge says nothing about where the vendor's next one
+    # belongs; copying it would park an ordinary charge in the holding account.
+    booked(site, posting_ctx, uncoded(EARLIER), "1144")
+    report = draft_vouchers([uncoded(EARLIER), uncoded(LATER)], posting_ctx, ledger, own_account_ids=OWN_ACCOUNTS)
+    assert report.drafted == []
+    assert LATER not in report.handled_in_ledger
+
+
+def test_a_disputed_charge_does_not_make_a_consistent_payee_look_mixed(posting_ctx, ledger, site) -> None:
+    source = booked(site, posting_ctx, uncoded(EARLIER), "5215")
+    booked(site, posting_ctx, uncoded("txn_deposit"), "1144")
+    report = draft_vouchers(
+        [uncoded(EARLIER), uncoded("txn_deposit"), uncoded(LATER)], posting_ctx, ledger, own_account_ids=OWN_ACCOUNTS
+    )
+    assert len(report.drafted) == 1
+    (draft,) = [doc for doc in vouchers_on(site) if doc[TRANSACTION_ID_FIELD] == LATER]
+    assert draft["accounts"][1]["account"] == posting_ctx.link("5215")
+    assert f"as {source}" in draft["remark"]
+
+
 def test_only_a_submitted_voucher_is_history(posting_ctx, ledger, site) -> None:
     # A draft is a proposal nobody has agreed to yet, and a cancelled voucher
     # is one somebody took back; neither is a decision to copy.

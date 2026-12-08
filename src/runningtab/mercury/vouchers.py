@@ -592,7 +592,9 @@ class PayeeHistory:
     somebody took back. It answers only when every such voucher went to the
     same single account. A payee booked to several -- a person reimbursed for
     many kinds of spend -- has no answer, because copying whichever came last
-    would be a guess wearing a precedent.
+    would be a guess wearing a precedent. A voucher to the chart's
+    pending-resolution account is left out: disputing one charge does not say
+    where the payee's next one belongs.
 
     Read lazily, once per payee per run, and only for payees with an uncoded
     row: each answer costs a read of every voucher submitted for that payee.
@@ -640,6 +642,11 @@ class PayeeHistory:
             if len(numbers) != 1 or None in numbers:
                 # A split voucher, or an account outside the chart: no single answer.
                 return None
+            if numbers == {self._chart.pending_resolution}:
+                # A contested charge says nothing about where this payee's
+                # ordinary spend belongs: neither a precedent nor a
+                # contradiction of one.
+                continue
             booked.append((_text(voucher.get("posting_date")), name, numbers.pop() or ""))
         if not booked or len({number for _, _, number in booked}) != 1:
             return None
