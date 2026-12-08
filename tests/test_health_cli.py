@@ -594,7 +594,7 @@ def test_the_cursor_age_comes_from_the_ingest_state(wired, tmp_path) -> None:
 
 VENDORS_TOML = """\
 [vendors.Microsoft]
-card = ["cp_workspace"]
+counterparty = ["cp_workspace"]
 """
 
 

@@ -57,7 +57,7 @@ def test_a_card_row_has_no_person():
 
 
 def test_a_vendor_lists_its_card_ids_and_the_file_keeps_its_order():
-    assert example_vendors().card_ids_of("JetBrains") == ("cp_jetbrains",)
+    assert example_vendors().counterparty_ids_of("JetBrains") == ("cp_jetbrains",)
     assert example_vendors().names == ("Microsoft", "JetBrains")
 
 
@@ -80,14 +80,16 @@ def test_a_file_on_disk_is_read(tmp_path):
 @pytest.mark.parametrize(
     "text, words",
     [
-        ('[vendors.A]\ncard=["x"]\n[vendors.B]\ncard=["x"]', "'x' is listed under both A and B"),
+        ('[vendors.A]\ncounterparty=["x"]\n[vendors.B]\ncounterparty=["x"]', "'x' is listed under both A and B"),
         ('[vendors.A]\nreimbursement=["Acme"]\n[vendors.B]\nreimbursement=["ACME "]', "under both A and B"),
-        ('[vendors.A]\ncard=["x","x"]', "twice"),
+        ('[vendors.A]\ncounterparty=["x","x"]', "twice"),
         (
-            '[vendors.A]\ncard=["x"]\n[people]\nx={party_type="Shareholder",party="S"}',
-            "both a vendor's card id and a person",
+            '[vendors.A]\ncounterparty=["x"]\n[people]\nx={party_type="Shareholder",party="S"}',
+            "both a vendor's counterparty id and a person",
         ),
         ('[vendors.A]\ncards=["x"]', "vendors.A.cards: unknown key"),
+        # The key's old name: refused, naming the new one.
+        ('[vendors.A]\ncard=["x"]', "vendors.A.card: renamed; list these ids under `counterparty`"),
         ('[people]\nx={party_type="Shareholder"}', "people.x.party: missing"),
         ("[vendors.A]\n[vendors.a]", "A and a are one vendor"),
         ('[vendors.""]', "vendors.: a vendor name must not be empty"),
@@ -106,7 +108,7 @@ def test_a_refusal_names_the_file():
 
 def test_unlisted_names_each_gap_with_what_to_paste():
     saas, ai = rows()["txn_card_saas"], rows()["txn_card_ai"]
-    vendors = parse_vendors('[vendors.Microsoft]\ncard=["cp_workspace"]', source="vendors.toml")
+    vendors = parse_vendors('[vendors.Microsoft]\ncounterparty=["cp_workspace"]', source="vendors.toml")
     zed = reimbursement("Reimbursement for expense at Zed", id="txn_zed")
     paid_back = reimbursement("Paid back", id="txn_paid_back")
     pending = dataclasses.replace(ai, id="txn_pending", status=Status.PENDING)
@@ -181,7 +183,7 @@ def test_a_reimbursement_paid_back_never_resolves_by_its_memo():
 
 
 def test_a_movement_between_own_accounts_never_resolves_even_when_listed():
-    listing_own = parse_vendors('[vendors.Microsoft]\ncard = ["acct_chk_2"]', source="vendors.toml")
+    listing_own = parse_vendors('[vendors.Microsoft]\ncounterparty = ["acct_chk_2"]', source="vendors.toml")
     transfer = rows()["txn_transfer_out"]
     assert transfer.counterparty_id == "acct_chk_2"
     assert listing_own.vendor_for(transfer, own_account_ids=OWN) is None

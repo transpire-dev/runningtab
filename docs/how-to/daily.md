@@ -59,7 +59,7 @@ runningtab vendors unlisted --target books
 
 The command reads Mercury only, needs no ledger setup, and exits `1` while anything is unlisted. Each line shows what to add to `vendors.toml`:
 
-- `card name not listed`: Paste the `id` under the vendor's `card` list, or add a new `[vendors.<name>]` table.
+- `card name not listed`: Paste the `id` under the vendor's `counterparty` list, or add a new `[vendors.<name>]` table.
 - `reimbursement name not listed`: Paste the merchant name under the vendor's `reimbursement` list.
 - `reimbursement memo names no merchant`: The memo lacks the `Reimbursement for expense at <merchant>` text. Fix the memo in Mercury.
 - `person not in [people]`: Add the `id` to `[people]` with the person's `party_type` and `party`, created by hand in ERPNext.
