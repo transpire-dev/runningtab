@@ -547,7 +547,7 @@ def _entries_world(
         "fieldname": FIELD,
         "disabled": 0,
     }
-    site.documents[("Company", "Example Co")] = {
+    site.documents[("Company", "Transpire")] = {
         "accounts_frozen_till_date": closed_through,
         "role_allowed_for_frozen_entries": None,
     }
