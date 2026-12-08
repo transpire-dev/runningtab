@@ -7,6 +7,7 @@ one -- same rule as every other Mercury test.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 
 import httpx2
@@ -15,11 +16,13 @@ from icedcoffee_sync.frappe.client import Client, SiteConfig
 
 from runningtab.chart import load_chart_entries
 from runningtab.mercury.mapping import parse_mapping
-from runningtab.mercury.session import posting_context
+from runningtab.mercury.session import posting_context, read_vendor_site
 from runningtab.period import PeriodError
 from runningtab.period.lock import LockState
-from tests.conftest import EXAMPLE_BOOKS, TEST_MAPPING_TOML
+from runningtab.vendors import Party
+from tests.conftest import EXAMPLE_BOOKS, TEST_MAPPING_TOML, example_vendors
 from tests.test_mercury_posting import _Site
+from tests.test_mercury_vouchers import rows
 
 SITE = SiteConfig(url="https://example.test", api_key="KEY", api_secret="SECRET")  # noqa: S106
 COMPANY = "Transpire"
@@ -108,3 +111,151 @@ def test_the_context_drafts_for_the_account_the_chart_tags_pending_resolution(si
     )
     assert ctx.chart.drafts_a_voucher("1144")
     assert not ctx.chart.drafts_a_voucher("1143")
+
+
+def _context_paths(site: _Site, ledger, **extra) -> list[str]:
+    site.documents[("Company", COMPANY)] = {
+        "accounts_frozen_till_date": None,
+        "role_allowed_for_frozen_entries": None,
+    }
+    site.requests.clear()
+    posting_context(
+        ledger,
+        company=COMPANY,
+        mapping=parse_mapping(TEST_MAPPING_TOML),
+        chart=load_chart_entries(EXAMPLE_BOOKS.chart_path),
+        bot_user=EXAMPLE_BOOKS.bot.user,
+        **extra,
+    )
+    return [request.url.path for request in site.requests]
+
+
+def test_a_books_directory_without_vendors_makes_no_extra_request(site, ledger) -> None:
+    without = _context_paths(site, ledger)
+    explicit_none = _context_paths(site, ledger, vendors=None)
+    assert explicit_none == without
+    assert not any(path.endswith(("Supplier", "Shareholder", "Accounting Dimension")) for path in without)
+
+
+def test_a_context_without_vendors_has_no_vendor_site(site, ledger) -> None:
+    site.documents[("Company", COMPANY)] = {"accounts_frozen_till_date": None, "role_allowed_for_frozen_entries": None}
+    ctx = posting_context(
+        ledger,
+        company=COMPANY,
+        mapping=parse_mapping(TEST_MAPPING_TOML),
+        chart=load_chart_entries(EXAMPLE_BOOKS.chart_path),
+        bot_user=EXAMPLE_BOOKS.bot.user,
+    )
+    assert ctx.vendor_site is None
+
+
+def test_the_context_carries_the_vendor_site_it_was_given_vendors_for(site, ledger) -> None:
+    _install_dimension(site)
+    paths = _context_paths(site, ledger, vendors=example_vendors())
+    assert any(path.endswith("Supplier") for path in paths)
+
+
+def _install_dimension(site: _Site) -> None:
+    site.documents[("Accounting Dimension", "Supplier")] = {
+        "document_type": "Supplier",
+        "fieldname": "vendor",
+        "disabled": 0,
+    }
+    for doctype in ("Journal Entry Account", "GL Entry"):
+        site.documents[("Custom Field", f"{doctype}-vendor")] = {"dt": doctype, "fieldname": "vendor"}
+
+
+def _site_with_everything(site: _Site) -> None:
+    site.documents[("Supplier", "Microsoft")] = {"supplier_name": "Microsoft", "disabled": 0}
+    site.documents[("Shareholder", "SH-0001")] = {}
+    _install_dimension(site)
+
+
+def test_the_vendor_site_maps_suppliers_people_and_the_dimension(site, ledger) -> None:
+    _site_with_everything(site)
+    vendor_site = read_vendor_site(ledger, example_vendors())
+    assert vendor_site.suppliers == {"Microsoft": "Microsoft"}
+    assert vendor_site.dimension_field == "vendor"
+    assert vendor_site.people_present == {Party("Shareholder", "SH-0001")}
+    assert len(vendor_site.problems) == 1
+    assert "JetBrains" in vendor_site.problems[0]
+    assert "runningtab vendors apply" in vendor_site.problems[0]
+
+
+def test_a_missing_dimension_and_person_are_problems_not_errors(site, ledger) -> None:
+    site.documents[("Supplier", "Microsoft")] = {"supplier_name": "Microsoft", "disabled": 0}
+    site.documents[("Supplier", "JetBrains")] = {"supplier_name": "JetBrains", "disabled": 0}
+    vendor_site = read_vendor_site(ledger, example_vendors())
+    assert vendor_site.dimension_field is None
+    assert vendor_site.people_present == frozenset()
+    assert len(vendor_site.problems) == 2
+    assert "install-dimension" in vendor_site.problems[0]
+    assert "SH-0001" in vendor_site.problems[1]
+
+
+def test_an_enabled_dimension_without_its_custom_fields_is_not_ready(site, ledger) -> None:
+    _site_with_everything(site)
+    del site.documents[("Custom Field", "GL Entry-vendor")]
+    vendor_site = read_vendor_site(ledger, example_vendors())
+    assert vendor_site.dimension_field is None
+    [dimension_problem] = [line for line in vendor_site.problems if "install-dimension" in line]
+    assert "GL Entry" in dimension_problem
+    # The bank line's party does not depend on the dimension.
+    assert vendor_site.party_for(rows()["txn_card_saas"]) == Party("Supplier", "Microsoft")
+
+
+def test_two_enabled_supplier_dimensions_are_a_problem_not_an_exception(site, ledger) -> None:
+    _site_with_everything(site)
+    site.documents[("Accounting Dimension", "Supplier 2")] = {
+        "document_type": "Supplier",
+        "fieldname": "payee",
+        "disabled": 0,
+    }
+    vendor_site = read_vendor_site(ledger, example_vendors())
+    assert vendor_site.dimension_field is None
+    assert any("2 enabled Supplier accounting dimensions" in line for line in vendor_site.problems)
+
+
+class _SiteRefusingShareholders(_Site):
+    def handler(self, request):
+        if request.url.path.endswith("/Shareholder"):
+            self.requests.append(request)
+            return httpx2.Response(403, json={"errors": [{"type": "PermissionError", "message": "no"}]})
+        return super().handler(request)
+
+
+def test_a_party_type_the_bot_cannot_read_is_a_problem_naming_the_fix() -> None:
+    refusing = _SiteRefusingShareholders()
+    _site_with_everything(refusing)
+    with Client(SITE, transport=httpx2.MockTransport(refusing.handler)) as client:
+        vendor_site = read_vendor_site(client, example_vendors())
+    assert vendor_site.people_present == frozenset()
+    assert any("Shareholder" in line and "runningtab access provision" in line for line in vendor_site.problems)
+    assert not any("SH-0001 is not on the site" in line for line in vendor_site.problems)
+
+
+def _reimbursement():
+    return dataclasses.replace(
+        rows()["txn_card_ai"],
+        kind="expenseReimbursement",
+        external_memo="Reimbursement for expense at JetBrains s.r.o.",
+        counterparty_id="cp_member_1",
+        counterparty_name="Member One",
+    )
+
+
+def test_party_for_a_card_row_is_its_supplier_and_a_reimbursement_its_person(site, ledger) -> None:
+    _site_with_everything(site)
+    vendor_site = read_vendor_site(ledger, example_vendors())
+    assert vendor_site.party_for(rows()["txn_card_saas"]) == Party("Supplier", "Microsoft")
+    assert vendor_site.party_for(_reimbursement()) == Party("Shareholder", "SH-0001")
+
+
+def test_a_reimbursement_never_falls_back_to_its_merchants_supplier(site, ledger) -> None:
+    _site_with_everything(site)
+    site.documents[("Supplier", "JetBrains")] = {"supplier_name": "JetBrains", "disabled": 0}
+    del site.documents[("Shareholder", "SH-0001")]
+    vendor_site = read_vendor_site(ledger, example_vendors())
+    assert vendor_site.party_for(_reimbursement()) is None
+    # The journal entry's vendor is still the merchant.
+    assert vendor_site.supplier_for(_reimbursement()) == "JetBrains"
