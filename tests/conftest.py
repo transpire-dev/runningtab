@@ -32,6 +32,7 @@ from runningtab.mercury.models import Transaction, parse_transaction
 from runningtab.mercury.posting import PostingContext
 from runningtab.mercury.vouchers import Chart
 from runningtab.site import Target, mercury_config, site_config
+from runningtab.vendors import Vendors, parse_vendors
 
 if TYPE_CHECKING:
     from runningtab.health import AccountLedger
@@ -292,6 +293,24 @@ def posting_ctx(mercury_mapping: Mapping) -> PostingContext:
         chart=example_chart(),
         mercury_account_names={"acct_chk_1": "Transpire Checking", "acct_chk_2": "Transpire Savings"},
     )
+
+
+VENDORS_TOML = """\
+[vendors.Microsoft]
+card = ["cp_workspace"] # Microsoft 365
+
+[vendors.JetBrains]
+card = ["cp_jetbrains"]
+reimbursement = ["JetBrains s.r.o."]
+
+[people]
+"cp_member_1" = { party_type = "Shareholder", party = "SH-0001" }
+"""
+
+
+def example_vendors() -> Vendors:
+    """The vendor vocabulary the vendor tests resolve against."""
+    return parse_vendors(VENDORS_TOML, source="vendors.toml")
 
 
 def example_chart() -> Chart:

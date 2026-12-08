@@ -106,6 +106,30 @@ This file maps accounts for `period export`. Its required tables are `[types]` f
 
 Every postable account must appear exactly once across `[accounts]` and `[builtin]`. See the [example mapping](https://github.com/transpire-dev/runningtab/blob/main/examples/books/qbo.toml).
 
+## `vendors.toml`
+
+This optional file names the vendor of each payment so the ledger can carry it. A books directory without it behaves as it did before.
+
+```toml
+[vendors.Microsoft]
+card = ["cp_workspace"] # Microsoft 365
+
+[vendors.JetBrains]
+card = ["cp_jetbrains"]
+reimbursement = ["JetBrains s.r.o."]
+
+[people]
+"cp_member_1" = { party_type = "Shareholder", party = "SH-0001" }
+```
+
+| Key | Meaning |
+| --- | --- |
+| `vendors.<name>.card` | Mercury counterparty ids of card payments to this vendor. |
+| `vendors.<name>.reimbursement` | Merchant names as they appear in a reimbursement memo (`Reimbursement for expense at <name>`). Case and runs of spaces are ignored. |
+| `people.<id>` | A member repaid by reimbursement, keyed by Mercury counterparty id: the ERPNext `party_type` and `party` of the person, created by hand. |
+
+Ids win: a vendor's name is a label, and a card id resolves the same whatever Mercury calls the merchant today. Each card id, reimbursement name and person id may appear once in the whole file. Listing one twice, under two vendors or as both a card id and a person, is refused when the file loads, as is any unknown key.
+
 ## Chart document
 
 The document at `chart_doc` combines explanatory prose with generated regions:

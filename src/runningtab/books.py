@@ -35,6 +35,8 @@ CHART_FILE = "chart.coa"
 MERCURY_FILE = "mercury.toml"
 FORECAST_FILE = "forecast.toml"
 QBO_FILE = "qbo.toml"
+# Optional, so not in _DATA_FILES: a books directory without it behaves as before.
+VENDORS_FILE = "vendors.toml"
 _DATA_FILES = (CHART_FILE, MERCURY_FILE, FORECAST_FILE, QBO_FILE)
 
 # One path segment: the name namespaces the Mercury ingest's local state.
@@ -105,6 +107,11 @@ class Books:
     def qbo_path(self) -> pathlib.Path:
         """What QuickBooks Online needs to know about the chart."""
         return self.directory / QBO_FILE
+
+    @property
+    def vendors_path(self) -> pathlib.Path:
+        """The optional vendor vocabulary; the file may not exist."""
+        return self.directory / VENDORS_FILE
 
 
 def resolve_books(flag: pathlib.Path | None, environ: Mapping[str, str] = os.environ) -> Books:

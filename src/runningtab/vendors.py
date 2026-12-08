@@ -1,0 +1,256 @@
+"""`vendors.toml`: which vendor each payment was to, and which person a reimbursement repaid.
+
+A books directory may carry a `vendors.toml`. It is a vocabulary the ledger
+posting reads, so it is read as strictly as `books.toml`: an unknown or missing
+key is refused by its dotted name, and so is anything listed twice, because a
+card id that resolved to two vendors would pick one of them silently.
+
+Ids win. A vendor's name is a label; what resolves a card row is its Mercury
+counterparty id, and what resolves a reimbursement is the merchant its memo
+names, compared with case and runs of whitespace ignored.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import datetime as dt
+import enum
+import pathlib
+import tomllib
+from collections.abc import Iterable, Mapping
+from typing import Any
+
+from runningtab.mercury.classify import is_internal_transfer
+from runningtab.mercury.models import Transaction
+
+CARD_KIND = "creditCardTransaction"
+REIMBURSEMENT_KIND = "expenseReimbursement"
+MEMO_PREFIX = "Reimbursement for expense at "
+
+
+class VendorsError(ValueError):
+    """`vendors.toml` is not a vocabulary runningtab can read."""
+
+
+def _normalise(name: str) -> str:
+    """Names are compared case-insensitively with runs of whitespace collapsed, as Mercury account names are."""
+    return " ".join(name.split()).casefold()
+
+
+def memo_merchant(memo: str | None) -> str | None:
+    """The merchant a reimbursement memo names: the text after the prefix, or None when there is none."""
+    if memo is None or not memo.startswith(MEMO_PREFIX):
+        return None
+    return memo[len(MEMO_PREFIX) :].strip() or None
+
+
+@dataclasses.dataclass(frozen=True)
+class Party:
+    """An ERPNext party a person was created as by hand."""
+
+    party_type: str
+    party: str
+
+
+@dataclasses.dataclass(frozen=True)
+class Vendors:
+    """The vocabulary: vendor names in file order, and what resolves to each."""
+
+    names: tuple[str, ...]
+    people: Mapping[str, Party]
+    # Counterparty id -> vendor, and normalised memo merchant -> vendor.
+    cards: Mapping[str, str]
+    memos: Mapping[str, str]
+
+    def vendor_for(self, transaction: Transaction) -> str | None:
+        """The vendor a row was paid to, or None when the file does not name it."""
+        if transaction.kind == REIMBURSEMENT_KIND:
+            merchant = memo_merchant(transaction.external_memo)
+            return self.vendor_for_memo(merchant) if merchant else None
+        if transaction.counterparty_id is None:
+            return None
+        return self.cards.get(transaction.counterparty_id)
+
+    def person_for(self, transaction: Transaction) -> Party | None:
+        """The person a reimbursement repaid, or None for any other row or an unlisted person."""
+        if transaction.kind != REIMBURSEMENT_KIND or transaction.counterparty_id is None:
+            return None
+        return self.people.get(transaction.counterparty_id)
+
+    def vendor_for_memo(self, name: str) -> str | None:
+        """The vendor a reimbursement memo's merchant name belongs to."""
+        return self.memos.get(_normalise(name))
+
+    def card_ids_of(self, vendor: str) -> tuple[str, ...]:
+        """The card counterparty ids listed under a vendor."""
+        return tuple(card for card, owner in self.cards.items() if owner == vendor)
+
+
+_VENDOR_KEYS = ("card", "reimbursement")
+_PERSON_KEYS = ("party_type", "party")
+
+
+def _strings(value: Any, where: str, problems: list[str]) -> list[str]:
+    if isinstance(value, list) and all(isinstance(item, str) and item.strip() for item in value):
+        return value
+    problems.append(f"{where}: must be a list of strings")
+    return []
+
+
+def _parse_people(table: Any, problems: list[str]) -> dict[str, Party]:
+    people: dict[str, Party] = {}
+    if not isinstance(table, dict):
+        problems.append("people: must be a table")
+        return people
+    for person_id, entry in table.items():
+        where = f"people.{person_id}"
+        if not isinstance(entry, dict):
+            problems.append(f"{where}: must be a table")
+            continue
+        problems.extend(f"{where}.{key}: unknown key" for key in sorted(entry.keys() - set(_PERSON_KEYS)))
+        values: list[str] = []
+        for key in _PERSON_KEYS:
+            value = entry.get(key)
+            if key not in entry:
+                problems.append(f"{where}.{key}: missing")
+            elif not (isinstance(value, str) and value.strip()):
+                problems.append(f"{where}.{key}: must be a string, not empty")
+            else:
+                values.append(value)
+        if len(values) == len(_PERSON_KEYS):
+            people[person_id] = Party(*values)
+    return people
+
+
+def _twice(where: str, what: str, value: str, first: str, second: str) -> str:
+    if first == second:
+        return f"{where}: {what} {value!r} is listed twice"
+    return f"{where}: {what} {value!r} is listed under both {first} and {second}"
+
+
+def _parse_vendors_table(vendors: Any, problems: list[str]) -> tuple[tuple[str, ...], dict[str, str], dict[str, str]]:
+    """Vendor names in file order, card id -> vendor, and normalised reimbursement name -> vendor."""
+    names: list[str] = []
+    seen_names: dict[str, str] = {}
+    cards: dict[str, str] = {}
+    memos: dict[str, str] = {}
+    if not isinstance(vendors, dict):
+        problems.append("vendors: must be a table")
+        return (), cards, memos
+    for name, entry in vendors.items():
+        where = f"vendors.{name}"
+        if _normalise(name) in seen_names:
+            problems.append(f"{where}: {seen_names[_normalise(name)]} and {name} are one vendor")
+            continue
+        seen_names[_normalise(name)] = name
+        names.append(name)
+        if not isinstance(entry, dict):
+            problems.append(f"{where}: must be a table")
+            continue
+        problems.extend(f"{where}.{key}: unknown key" for key in sorted(entry.keys() - set(_VENDOR_KEYS)))
+        for card in _strings(entry.get("card", []), f"{where}.card", problems):
+            if card in cards:
+                problems.append(_twice(where, "card id", card, cards[card], name))
+            else:
+                cards[card] = name
+        for memo in _strings(entry.get("reimbursement", []), f"{where}.reimbursement", problems):
+            key = _normalise(memo)
+            if key in memos:
+                problems.append(_twice(where, "reimbursement name", memo, memos[key], name))
+            else:
+                memos[key] = name
+    return tuple(names), cards, memos
+
+
+def parse_vendors(text: str, *, source: str) -> Vendors:
+    """Parse `vendors.toml` text; every problem found is named by dotted key, one per line, under `source`."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        raise VendorsError(f"{source}: not valid TOML: {error}") from error
+    problems: list[str] = []
+    problems.extend(f"{key}: unknown key" for key in sorted(data.keys() - {"vendors", "people"}))
+    people = _parse_people(data.get("people", {}), problems)
+    names, cards, memos = _parse_vendors_table(data.get("vendors", {}), problems)
+    for card in sorted(cards.keys() & people.keys()):
+        problems.append(f"people.{card}: {card!r} is both a vendor's card id and a person")
+    if problems:
+        raise VendorsError("\n".join(f"{source}: {problem}" for problem in problems))
+    return Vendors(names=names, people=people, cards=cards, memos=memos)
+
+
+def load_vendors(path: pathlib.Path) -> Vendors | None:
+    """The vocabulary at `path`, or None when the books directory has no `vendors.toml`."""
+    if not path.exists():
+        return None
+    return parse_vendors(path.read_text(encoding="utf-8"), source=str(path))
+
+
+class Gap(enum.StrEnum):
+    """What a spend row names that `vendors.toml` does not."""
+
+    CARD_NAME = "card name not listed"
+    MEMO_NAME = "reimbursement name not listed"
+    MEMO_UNREADABLE = "reimbursement memo names no merchant"
+    PERSON = "person not in [people]"
+
+
+@dataclasses.dataclass(frozen=True)
+class Unlisted:
+    """One name the file should list, with the rows that need it."""
+
+    gap: Gap
+    name: str
+    counterparty_id: str | None
+    transaction_ids: tuple[str, ...]
+    oldest_days: int
+
+
+def unlisted(
+    transactions: Iterable[Transaction],
+    vendors: Vendors,
+    now: dt.datetime,
+    *,
+    own_account_ids: Iterable[str],
+) -> list[Unlisted]:
+    """Spend `vendors` does not name, grouped by what to paste into the file, oldest first.
+
+    A reimbursement can yield both a memo gap and a person gap: the file may
+    know the merchant but not who was repaid, or the reverse.
+    """
+    own = set(own_account_ids)
+    # (gap, normalised name, id) -> (name as first seen, row ids, oldest age)
+    found: dict[tuple[Gap, str, str | None], tuple[str, list[str], int]] = {}
+
+    def note(gap: Gap, name: str, counterparty_id: str | None, transaction: Transaction) -> None:
+        age = (now - (transaction.posted_at or transaction.created_at)).days
+        key = (gap, _normalise(name), counterparty_id)
+        first, ids, oldest = found.get(key, (name, [], age))
+        found[key] = (first, [*ids, transaction.id], max(oldest, age))
+
+    for transaction in transactions:
+        if (
+            not transaction.is_postable
+            or transaction.amount >= 0
+            or transaction.kind not in (CARD_KIND, REIMBURSEMENT_KIND)
+            or is_internal_transfer(transaction, own)
+        ):
+            continue
+        if transaction.kind == CARD_KIND:
+            if vendors.vendor_for(transaction) is None:
+                label = transaction.counterparty_name or transaction.bank_description or "(unnamed)"
+                note(Gap.CARD_NAME, label, transaction.counterparty_id, transaction)
+            continue
+        merchant = memo_merchant(transaction.external_memo)
+        if merchant is None:
+            note(Gap.MEMO_UNREADABLE, (transaction.external_memo or "").strip() or "(no memo)", None, transaction)
+        elif vendors.vendor_for_memo(merchant) is None:
+            note(Gap.MEMO_NAME, merchant, None, transaction)
+        if vendors.person_for(transaction) is None:
+            label = transaction.counterparty_name or transaction.counterparty_id or "(unnamed)"
+            note(Gap.PERSON, label, transaction.counterparty_id, transaction)
+    result = [
+        Unlisted(gap, name, counterparty_id, tuple(ids), oldest)
+        for (gap, _, counterparty_id), (name, ids, oldest) in found.items()
+    ]
+    return sorted(result, key=lambda item: -item.oldest_days)
