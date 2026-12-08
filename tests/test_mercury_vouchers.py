@@ -31,6 +31,7 @@ from runningtab.mercury.vouchers import (
     Chart,
     Lookups,
     Outcome,
+    PayeeHistory,
     coded_account,
     draft_vouchers,
     journal_entry,
@@ -414,6 +415,98 @@ def test_a_reconciled_uncoded_row_still_refuses_two_vouchers(posting_ctx, ledger
 def test_an_uncoded_row_with_no_history_stays_uncoded(posting_ctx, ledger, site) -> None:
     report = draft_vouchers([uncoded(LATER)], posting_ctx, ledger, own_account_ids=OWN_ACCOUNTS)
     assert (report.drafted, report.handled_in_ledger) == ([], set())
+
+
+def history_for(posting_ctx, ledger, transactions: list[Transaction]) -> PayeeHistory:
+    return PayeeHistory(ledger, Lookups(ledger), transactions, posting_ctx, posting_ctx.chart)
+
+
+def reads_of(site: _Site) -> tuple[list[str], list[str]]:
+    """(joined list reads, single-document reads) among the requests so far, by doctype."""
+    joined, singles = [], []
+    for request in site.requests:
+        if request.method != "GET":
+            continue
+        parts = [segment.replace("%20", " ") for segment in request.url.path.split("/")]
+        if parts[-2] != "document":
+            singles.append(parts[-2])
+        elif "accounts." in request.url.params.get("fields", ""):
+            joined.append(parts[-1])
+    return joined, singles
+
+
+def test_history_reads_nothing_until_a_payee_is_asked_about(posting_ctx, ledger, site) -> None:
+    booked(site, posting_ctx, uncoded(EARLIER), "5215")
+    history = history_for(posting_ctx, ledger, [uncoded(EARLIER), uncoded(LATER)])
+    site.requests.clear()
+    assert history.account_for(None) is None
+    assert site.requests == []
+    assert history.account_for(PAYEE) is not None
+    assert reads_of(site) == ([JOURNAL_ENTRY], [])
+
+
+def test_history_makes_no_single_document_read_however_many_payees_and_vouchers(posting_ctx, ledger, site) -> None:
+    payees = {"cp_a": "5215", "cp_b": "5110", "cp_c": "5215"}
+    every: list[Transaction] = []
+    for payee in payees:
+        for index in range(3):
+            transaction = dataclasses.replace(uncoded(EARLIER, payee), id=f"txn_{payee}_{index}")
+            booked(site, posting_ctx, transaction, payees[payee])
+            every.append(transaction)
+    history = history_for(posting_ctx, ledger, every)
+    site.requests.clear()
+    answers = {payee: history.account_for(payee) for payee in payees}
+    assert {payee: answer[0] for payee, answer in answers.items() if answer} == payees
+    # The cache holds for a repeat question too.
+    assert history.account_for("cp_a") == answers["cp_a"]
+    assert reads_of(site) == ([JOURNAL_ENTRY], [])
+
+
+def test_history_names_the_latest_voucher_by_date_then_name(posting_ctx, ledger, site) -> None:
+    every, names = [], []
+    for index, posted in enumerate(["2026-08-02", "2026-08-09", "2026-08-09"]):
+        transaction = dataclasses.replace(uncoded(EARLIER), id=f"txn_latest_{index}")
+        name = booked(site, posting_ctx, transaction, "5215")
+        site.documents[(JOURNAL_ENTRY, name)]["posting_date"] = posted
+        every.append(transaction)
+        names.append(name)
+    history = history_for(posting_ctx, ledger, every)
+    assert history.account_for(PAYEE) == ("5215", max(names[1:]))
+
+
+def test_history_skips_a_voucher_cancelled_or_deleted_after_the_lookup_read_it(posting_ctx, ledger, site) -> None:
+    cancelled = dataclasses.replace(uncoded(EARLIER), id="txn_cancelled")
+    deleted = dataclasses.replace(uncoded(EARLIER), id="txn_deleted")
+    kept = dataclasses.replace(uncoded(EARLIER), id="txn_kept")
+    names = {
+        cancelled.id: booked(site, posting_ctx, cancelled, "5110"),
+        deleted.id: booked(site, posting_ctx, deleted, "5110"),
+        kept.id: booked(site, posting_ctx, kept, "5215"),
+    }
+    lookups = Lookups(ledger)
+    assert lookups.voucher(kept.id) is not None  # the run's own read, before anyone changes anything
+    site.documents[(JOURNAL_ENTRY, names[cancelled.id])]["docstatus"] = 2
+    del site.documents[(JOURNAL_ENTRY, names[deleted.id])]
+    history = PayeeHistory(ledger, lookups, [cancelled, deleted, kept], posting_ctx, posting_ctx.chart)
+    assert history.account_for(PAYEE) == ("5215", names[kept.id])
+
+
+@pytest.mark.parametrize("drop_childless_parents", [False, True])
+def test_history_gives_a_voucher_with_no_lines_no_account_but_the_banks(
+    posting_ctx, ledger, site, drop_childless_parents
+) -> None:
+    # A submitted voucher with no lines cannot exist on a real site. If one
+    # did, a left join returns it as a row of nulls and the payee has no
+    # answer, as for any voucher with no account but the bank's. An inner
+    # join drops it, and a voucher absent from the read of submitted ones is
+    # skipped like a deleted one.
+    site.drop_childless_parents = drop_childless_parents
+    good = dataclasses.replace(uncoded(EARLIER), id="txn_good")
+    empty = dataclasses.replace(uncoded(EARLIER), id="txn_empty")
+    named = booked(site, posting_ctx, good, "5215")
+    site.documents[(JOURNAL_ENTRY, booked(site, posting_ctx, empty, "5215"))]["accounts"] = []
+    history = history_for(posting_ctx, ledger, [good, empty])
+    assert history.account_for(PAYEE) == (("5215", named) if drop_childless_parents else None)
 
 
 def test_history_does_not_draft_into_a_closed_quarter(posting_ctx, ledger, site) -> None:
