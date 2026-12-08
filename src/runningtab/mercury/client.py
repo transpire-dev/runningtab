@@ -106,8 +106,8 @@ class MalformedResponseError(MercuryError):
     moved. An error status is the same failure wearing different clothes, which
     is why this is a `MercuryError`: to a caller both mean "no answer". Typed so
     the failure arrives as a report line -- `runningtab health` has seven sections to
-    print, and a `JSONDecodeError` out of the middle of one takes the other four
-    with it.
+    print, and a `JSONDecodeError` out of the middle of one takes the rest of
+    the report with it.
     """
 
 
