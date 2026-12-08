@@ -1852,7 +1852,7 @@ def _run_ingest(
             ctx = posting_context(
                 ledger,
                 mapping=load_mapping(books.mercury_path),
-                chart=load_chart(books.chart_path),
+                chart=load_chart_entries(books.chart_path),
                 bot_user=books.bot.user,
                 mercury=mercury,
                 company=company,
@@ -1981,7 +1981,7 @@ def mercury_install_bank_accounts(ctx: typer.Context, target: TargetOption, yes:
         context = posting_context(
             client,
             mapping=load_mapping(books.mercury_path),
-            chart=load_chart(books.chart_path),
+            chart=load_chart_entries(books.chart_path),
             bot_user=books.bot.user,
         )
         try:

@@ -13,7 +13,7 @@ import httpx2
 import pytest
 from icedcoffee_sync.frappe.client import Client, SiteConfig
 
-from runningtab.chart import load_chart
+from runningtab.chart import load_chart_entries
 from runningtab.mercury.mapping import parse_mapping
 from runningtab.mercury.session import posting_context
 from runningtab.period import PeriodError
@@ -47,7 +47,7 @@ def test_the_context_carries_the_lock_read_alongside_company(site, ledger) -> No
         ledger,
         company=COMPANY,
         mapping=parse_mapping(TEST_MAPPING_TOML),
-        chart=load_chart(EXAMPLE_BOOKS.chart_path),
+        chart=load_chart_entries(EXAMPLE_BOOKS.chart_path),
         bot_user=EXAMPLE_BOOKS.bot.user,
     )
     assert ctx.lock == LockState(closed_through=dt.date(2026, 6, 30), bypass_role=None)
@@ -62,7 +62,7 @@ def test_the_context_carries_no_lock_when_the_company_has_none(site, ledger) -> 
         ledger,
         company=COMPANY,
         mapping=parse_mapping(TEST_MAPPING_TOML),
-        chart=load_chart(EXAMPLE_BOOKS.chart_path),
+        chart=load_chart_entries(EXAMPLE_BOOKS.chart_path),
         bot_user=EXAMPLE_BOOKS.bot.user,
     )
     assert ctx.lock == LockState(closed_through=None, bypass_role=None)
@@ -82,10 +82,29 @@ def test_a_bot_that_cannot_see_the_lock_is_refused_not_told_there_is_none(site, 
             ledger,
             company=COMPANY,
             mapping=parse_mapping(TEST_MAPPING_TOML),
-            chart=load_chart(EXAMPLE_BOOKS.chart_path),
+            chart=load_chart_entries(EXAMPLE_BOOKS.chart_path),
             bot_user=EXAMPLE_BOOKS.bot.user,
         )
 
     message = str(exc.value)
     assert "Books Closed Through" in message
     assert "runningtab access provision --profile bot" in message
+
+
+def test_the_context_drafts_for_the_account_the_chart_tags_pending_resolution(site, ledger) -> None:
+    # The ingest finds the disputed-charges account by its tag. A context built
+    # without it would give a charge coded there a category in the bank and
+    # then silently never draft its voucher.
+    site.documents[("Company", COMPANY)] = {
+        "accounts_frozen_till_date": None,
+        "role_allowed_for_frozen_entries": None,
+    }
+    ctx = posting_context(
+        ledger,
+        company=COMPANY,
+        mapping=parse_mapping(TEST_MAPPING_TOML),
+        chart=load_chart_entries(EXAMPLE_BOOKS.chart_path),
+        bot_user=EXAMPLE_BOOKS.bot.user,
+    )
+    assert ctx.chart.drafts_a_voucher("1144")
+    assert not ctx.chart.drafts_a_voucher("1143")

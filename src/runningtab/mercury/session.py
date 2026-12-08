@@ -7,10 +7,10 @@ payloads alone.
 
 from __future__ import annotations
 
-from icedcoffee_sync.apply.model import DesiredAccount
 from icedcoffee_sync.erpnext.accounts import read_chart
 from icedcoffee_sync.frappe.client import Client
 
+from runningtab.chart import ChartEntry, pending_resolution_account
 from runningtab.coa import sole_company
 from runningtab.mercury.client import MercuryClient
 from runningtab.mercury.mapping import Mapping, MappingError, validate_against_chart
@@ -24,7 +24,7 @@ def posting_context(
     ledger: Client,
     *,
     mapping: Mapping,
-    chart: list[DesiredAccount],
+    chart: list[ChartEntry],
     bot_user: str,
     mercury: MercuryClient | None = None,
     company: str | None = None,
@@ -45,8 +45,14 @@ def posting_context(
     empty, so reading on would treat a closed quarter as open. Nothing else
     would catch that. ERPNext checks the frozen date only when GL entries
     are made, on submit, and the ingest saves its vouchers as drafts.
+
+    The chart arrives with its tags, not as bare accounts: the voucher pass
+    finds the account holding disputed charges by its `pending-resolution`
+    tag, and a context built without it would offer that account in the bank
+    and then never draft a voucher for it.
     """
-    unknown = validate_against_chart(mapping, {a.number for a in chart})
+    accounts = [entry.account for entry in chart]
+    unknown = validate_against_chart(mapping, {a.number for a in accounts})
     if unknown:
         raise MappingError(f"mercury.toml names accounts the chart does not have: {', '.join(unknown)}")
     company = company or sole_company(ledger)
@@ -54,12 +60,13 @@ def posting_context(
     lock = read_visible_lock(ledger, company, Profile.BOT)
     account_names = {a.number: a.document_name for a in read_chart(ledger, company) if a.number}
     mercury_names = {a.id: a.name for a in mercury.accounts()} if mercury is not None else {}
+    pending = pending_resolution_account(chart)
     return PostingContext(
         company=company,
         account_names=account_names,
         mapping=mapping,
         bot_user=bot_user,
-        chart=Chart.load(chart),
+        chart=Chart.load(accounts, pending_resolution=pending.number if pending is not None else None),
         mercury_account_names=mercury_names,
         lock=lock,
     )
