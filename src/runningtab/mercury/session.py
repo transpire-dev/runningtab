@@ -12,7 +12,7 @@ from typing import Any
 
 from icedcoffee_sync.erpnext.accounts import read_chart
 from icedcoffee_sync.frappe.client import Client
-from icedcoffee_sync.frappe.errors import PermissionError_
+from icedcoffee_sync.frappe.errors import DoesNotExistError, PermissionError_
 
 from runningtab.chart import ChartEntry, pending_resolution_account
 from runningtab.coa import sole_company
@@ -82,6 +82,11 @@ def posting_context(
 
 
 _NO_PERMISSION = "the books bot cannot read {what}; run `runningtab access provision`"
+_NOT_ON_SITE = "{what} does not exist on the site; correct its name in `vendors.toml` or install the doctype"
+
+# Only the site's refusals and absences are problem lines. A transport error
+# (connection, timeout) is left to propagate: a sync that cannot reach the site
+# should stop, not report each read as missing setup.
 
 
 def _read_or_problem[**P](
@@ -92,6 +97,8 @@ def _read_or_problem[**P](
         return read(*args, **kwargs)
     except PermissionError_:
         problems.append(_NO_PERMISSION.format(what=what))
+    except DoesNotExistError:
+        problems.append(_NOT_ON_SITE.format(what=what))
         return None
 
 
@@ -110,6 +117,11 @@ def _read_dimension_field(ledger: Client, problems: list[str]) -> str | None:
         return None
     except PermissionError_:
         problems.append(_NO_PERMISSION.format(what="the vendor dimension"))
+        return None
+    except DoesNotExistError:
+        problems.append(
+            _NOT_ON_SITE.format(what="the Accounting Dimension or Custom Field doctype") + "; drafts carry no vendor"
+        )
         return None
     if field is None:
         problems.append(f"no enabled Supplier accounting dimension, so drafts carry no vendor; run {install}")
