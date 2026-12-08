@@ -20,12 +20,13 @@ entry's vendor is changed it reposts those rows in a background job. That job
 can fail, leaving the lines saying one thing and the ledger another, which is
 what `EntryState.HALF` reports.
 
-Requests for N submitted entries and R reconciled Bank Transactions: one paged
-read of the entries, one `get` per entry for its lines,
-one paged read of reconciled Bank Transactions and one `get` each for its
-payment rows, and one paged read of every live Journal Entry GL row -- that is
-N + R `get`s plus three paged reads, whatever N is. With no vendor dimension on
-the site there is no field to read, and the GL read is skipped.
+Requests, however many entries and reconciled Bank Transactions there are, and
+no `get` at all: five paged list reads. Two read the submitted entries -- one
+for which exist, one asking for their lines as child-table fields -- two read
+the reconciled Bank Transactions the same way, for which exist and for their
+payment rows, and one reads every live Journal Entry GL row. With no vendor
+dimension on the site there is no field to read, and the GL read is skipped,
+leaving four.
 """
 
 from __future__ import annotations
@@ -147,13 +148,13 @@ def classify_entries(
             order_by=PAGE_ORDER,
         )
     )
+    lines_of = _entry_lines(ledger, field)
     reached, untraceable = _reached_by_bank_lines(ledger)
     ledger_rows = _live_ledger_rows(ledger, field) if field is not None else {}
     verdicts = []
     for entry in entries:
         name = str(entry["name"])
-        doc = ledger.get(JOURNAL_ENTRY, name)
-        lines = tuple(_row(line, field) for line in doc.get("accounts") or ())
+        lines = lines_of.get(name, ())
         ids = {*reached.get(name, ()), *([str(entry[TRANSACTION_ID_FIELD])] if entry.get(TRANSACTION_ID_FIELD) else [])}
         posting_date = dt.date.fromisoformat(str(entry["posting_date"]))
         group, supplier, reason = _group(sorted(ids), untraceable.get(name, []), known, site, own)
@@ -182,17 +183,50 @@ def _row(row: dict[str, Any], field: str | None) -> tuple[str, str, str]:
     return str(row.get("name") or ""), str(row.get("account") or ""), vendor
 
 
+def _entry_lines(ledger: Ledger, field: str | None) -> dict[str, tuple[tuple[str, str, str], ...]]:
+    """Entry name -> its lines in the entry's own order, from one paged read of every submitted entry's lines.
+
+    A field list can name a child table's fields (`accounts.account`), and the
+    site answers with one row per line. Whether an entry with no lines comes
+    back as one row of nulls or not at all is not known, so this says nothing
+    about which entries exist -- the caller's own read of them does -- and
+    skips a row with no line. The entry's `name` and each line's are both
+    `name`, so they are aliased apart: unaliased, the line's would replace the
+    entry's. A line's `idx` is its position in the entry.
+    """
+    fields = ["name as entry", "accounts.name as line", "accounts.account", "accounts.idx as position"]
+    if field is not None:
+        fields.append(f"accounts.{field} as vendor")
+    found: dict[str, list[tuple[int, tuple[str, str, str]]]] = {}
+    for row in ledger.iter_all(JOURNAL_ENTRY, fields=fields, filters=[["docstatus", "=", 1]], order_by=PAGE_ORDER):
+        if not row.get("line"):
+            continue
+        line = (str(row["line"]), str(row.get("account") or ""), str(row.get("vendor") or ""))
+        found.setdefault(str(row["entry"]), []).append((int(row.get("position") or 0), line))
+    return {entry: tuple(line for _, line in sorted(lines, key=lambda pair: pair[0])) for entry, lines in found.items()}
+
+
 def _reached_by_bank_lines(ledger: Ledger) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
     """For each entry, the Mercury ids of the reconciled Bank Transactions matched to it, and the ones without an id.
 
-    The match lives in a Bank Transaction's `payment_entries` child table,
-    which a field list cannot return, so each reconciled row is read whole.
-    A row with no Mercury id did not come from the sync -- a hand import, a
-    statement upload -- so the money it moved is unknown, and an entry it is
-    matched to cannot be traced whatever else reaches it.
+    The match lives in a Bank Transaction's `payment_entries` child table.
+    One paged read says which reconciled bank lines exist and another, asking
+    for the child table's fields, gives their payment rows; a bank line with
+    no payment rows reaches no entry. A row with no Mercury id did not come
+    from the sync -- a hand import, a statement upload -- so the money it moved
+    is unknown, and an entry it is matched to cannot be traced whatever else
+    reaches it.
     """
     reached: dict[str, list[str]] = {}
     untraceable: dict[str, list[str]] = {}
+    payments: dict[str, list[dict[str, Any]]] = {}
+    for payment in ledger.iter_all(
+        BANK_TRANSACTION,
+        fields=["name", "payment_entries.payment_document", "payment_entries.payment_entry"],
+        filters=[["status", "=", RECONCILED]],
+        order_by=PAGE_ORDER,
+    ):
+        payments.setdefault(str(payment["name"]), []).append(payment)
     for row in ledger.iter_all(
         BANK_TRANSACTION,
         fields=["name", TRANSACTION_ID_FIELD],
@@ -201,8 +235,7 @@ def _reached_by_bank_lines(ledger: Ledger) -> tuple[dict[str, list[str]], dict[s
     ):
         bank_line = str(row["name"])
         transaction_id = row.get(TRANSACTION_ID_FIELD)
-        doc = ledger.get(BANK_TRANSACTION, bank_line)
-        for payment in doc.get("payment_entries") or ():
+        for payment in payments.get(bank_line, ()):
             if payment.get("payment_document") != JOURNAL_ENTRY or not payment.get("payment_entry"):
                 continue
             entry = str(payment["payment_entry"])

@@ -92,6 +92,11 @@ def _multipart(request: httpx2.Request) -> tuple[dict[str, str], str, bytes]:
     return fields, filename, content
 
 
+def _field_expression(field: str) -> str:
+    """The `field` or `table.field` part of a list field, without its ` as alias`."""
+    return field.split(" as ", 1)[0]
+
+
 class _Site:
     """A tiny stand-in ERPNext, addressed through the real client.
 
@@ -126,6 +131,10 @@ class _Site:
         # once, right after the next paged read of that doctype -- the read a
         # sweep plans from -- and before anything the sweep writes.
         self.after_reading: dict[str, Any] = {}
+        # Whether a list read that joins a child table leaves out a parent
+        # with no child rows. A left join keeps it, an inner join drops it,
+        # and which one the real site does is not known.
+        self.drop_childless_parents = False
 
     def _stamp(self) -> str:
         self.saves += 1
@@ -199,6 +208,9 @@ class _Site:
         for (dt_, name), doc in self.documents.items():
             if dt_ != doctype or not all(doc.get(k) == v for k, v in wanted.items()):
                 continue
+            if any("." in _field_expression(field) for field in fields):
+                rows.extend(self._joined_rows(name, doc, fields))
+                continue
             row = {"name": name, "docstatus": doc.get("docstatus", 0)}
             row.update({field: doc.get(field) for field in fields if field not in row})
             rows.append(row)
@@ -213,6 +225,37 @@ class _Site:
         if "start" in request.url.params and doctype in self.after_reading:
             self.after_reading.pop(doctype)(self)
         return response
+
+    def _joined_rows(self, name: str, doc: dict[str, Any], fields: list[str]) -> list[dict[str, Any]]:
+        """A list read asking for child-table fields: one row per child row, as the real site joins them.
+
+        A field is `field`, `table.field` or either with ` as alias`, and a row
+        holds only what was asked for, under its alias. Fields are applied in
+        order, so a child `name` with no alias overwrites the parent's, as it
+        does on the real site. A parent with no child rows is one row with the
+        child fields null (a left join), unless `drop_childless_parents` says
+        the site's join drops it.
+        """
+        table = next(_field_expression(f).split(".")[0] for f in fields if "." in _field_expression(f))
+        children: list[dict[str, Any]] = [
+            {"idx": index, **child} for index, child in enumerate(doc.get(table) or (), start=1)
+        ]
+        if not children:
+            if self.drop_childless_parents:
+                return []
+            children = [{}]
+        rows = []
+        for child in children:
+            row: dict[str, Any] = {}
+            for field in fields:
+                expression = _field_expression(field)
+                alias = field.rsplit(" as ", 1)[1] if " as " in field else expression.rsplit(".", 1)[-1]
+                if "." in expression:
+                    row[alias] = child.get(expression.split(".", 1)[1])
+                else:
+                    row[alias] = name if expression == "name" else doc.get(expression)
+            rows.append(row)
+        return rows
 
     def _update(self, request: httpx2.Request, doctype: str, name: str) -> httpx2.Response:
         body = json.loads(request.content)
