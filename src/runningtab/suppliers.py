@@ -11,7 +11,7 @@ disabled or doubled is a refusal for a person to settle in the desk.
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from runningtab.dimension import SUPPLIER
@@ -72,10 +72,23 @@ def plan_suppliers(vendors: Vendors, rows: list[dict[str, Any]]) -> SupplierPlan
     return SupplierPlan(tuple(creates), present, extras, tuple(refusals))
 
 
-def apply_suppliers(ledger: Ledger, plan: SupplierPlan) -> list[tuple[str, str]]:
-    """Create each Supplier the plan lacks; returns (vendor, document name) for each."""
+def apply_suppliers(
+    ledger: Ledger,
+    plan: SupplierPlan,
+    *,
+    on_created: Callable[[str, str], None] | None = None,
+) -> list[tuple[str, str]]:
+    """Create each Supplier the plan lacks, in order; returns (vendor, document name) for each.
+
+    `on_created` is called right after each insert, so a caller can report a
+    Supplier that exists even when a later insert is refused and the list is
+    never returned. The vendor that failed is `plan.creates[number reported]`.
+    """
     created: list[tuple[str, str]] = []
     for vendor in plan.creates:
         document = ledger.insert(SUPPLIER, {"supplier_name": vendor, "supplier_type": "Company"})
-        created.append((vendor, str(document.get("name", "")) if isinstance(document, dict) else ""))
+        name = str(document.get("name", "")) if isinstance(document, dict) else ""
+        created.append((vendor, name))
+        if on_created is not None:
+            on_created(vendor, name)
     return created

@@ -2439,6 +2439,8 @@ def vendors_apply(ctx: typer.Context, target: TargetOption, yes: YesOption = Fal
     vendors = _books_vendors(books)
     config = site_config(books.site, target)
     typer.echo(f"site: {config.url}")
+    created: list[str] = []
+    inserting = False
     with Client(config) as client:
         try:
             plan = _supplier_plan(client, vendors)
@@ -2455,8 +2457,22 @@ def vendors_apply(ctx: typer.Context, target: TargetOption, yes: YesOption = Fal
                 typer.echo("refusing to apply: the Suppliers changed since planning; re-run `vendors apply` to review")
                 _print_supplier_plan(fresh)
                 raise typer.Exit(code=1)
-            for vendor, name in apply_suppliers(client, plan):
+            inserting = True
+
+            def report_created(vendor: str, name: str) -> None:
+                created.append(vendor)
                 typer.echo(f"  created {vendor} ({name})")
+
+            apply_suppliers(client, plan, on_created=report_created)
         except FrappeError as exc:
-            typer.echo(f"refused: the site said no: {re.sub(r'<[^>]+>', '', exc.message)}")
+            reason = re.sub(r"<[^>]+>", "", exc.message)
+            if inserting:
+                refused = plan.creates[len(created)]
+                typer.echo(f"refused: the site said no to Supplier {refused}: {reason}")
+                skipped = plan.creates[len(created) + 1 :]
+                if skipped:
+                    typer.echo(f"not attempted: {', '.join(skipped)}")
+                typer.echo(f"created before the refusal: {', '.join(created) or 'none'}")
+            else:
+                typer.echo(f"refused: the site said no: {reason}")
             raise typer.Exit(code=1) from exc

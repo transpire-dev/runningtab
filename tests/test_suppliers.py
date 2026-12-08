@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 
 import httpx2
+import pytest
 from icedcoffee_sync.frappe.client import Client, SiteConfig
+from icedcoffee_sync.frappe.errors import FrappeError
 
 from runningtab.suppliers import SupplierPlan, apply_suppliers, plan_suppliers, read_suppliers
 from tests.conftest import example_vendors
@@ -109,3 +111,24 @@ def test_two_suppliers_sharing_a_vendors_name_are_refused() -> None:
     assert len(plan.refusals) == 1
     assert "JetBrains" in plan.refusals[0]
     assert "JetBrains" not in plan.present
+
+
+def test_each_supplier_is_reported_as_it_is_made_even_when_a_later_one_is_refused() -> None:
+    site = _Site()
+    plan = _plan(site)
+    assert plan.creates == ("Microsoft", "JetBrains")
+    posts = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal posts
+        if request.method == "POST":
+            posts += 1
+            if posts == 2:
+                return httpx2.Response(409, json={"errors": [{"type": "DuplicateEntryError", "message": "exists"}]})
+        return site.handler(request)
+
+    config = SiteConfig(url="https://x.test", api_key="k", api_secret="s")  # noqa: S106
+    reported: list[str] = []
+    with Client(config, transport=httpx2.MockTransport(handler)) as client, pytest.raises(FrappeError):
+        apply_suppliers(client, plan, on_created=lambda vendor, _name: reported.append(vendor))
+    assert reported == ["Microsoft"]
