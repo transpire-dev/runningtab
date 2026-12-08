@@ -62,7 +62,7 @@ GRANTS: tuple[PermissionGrant, ...] = (
     PermissionGrant("Supplier", frozenset({"read", "write", "create"})),
     PermissionGrant("File", frozenset({"read", "write", "create"})),
     # The sync reads the Supplier dimension's fieldname and checks each
-    # `[people]` party exists before linking it, because a link to a missing
+    # `[[person]]` party exists before linking it, because a link to a missing
     # record refuses the whole Bank Transaction. Custom Field is how it learns
     # the dimension's field exists on every doctype that carries it; Frappe
     # gives read on it to System Manager alone, so it is granted here. Read

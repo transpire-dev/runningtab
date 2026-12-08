@@ -1324,7 +1324,8 @@ def test_a_snapshot_with_no_lock_known_drafts_the_voucher_as_before(mercury, led
 # --- the vendor vocabulary ------------------------------------------------
 
 MICROSOFT_ONLY = """\
-[vendors.Microsoft]
+[[vendor]]
+name = "Microsoft"
 counterparty = ["cp_workspace"]
 """
 

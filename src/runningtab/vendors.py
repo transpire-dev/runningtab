@@ -2,7 +2,7 @@
 
 A books directory may carry a `vendors.toml`. It is a vocabulary the ledger
 posting reads, so it is read as strictly as `books.toml`: an unknown or missing
-key is refused by its dotted name, and so is anything listed twice, because a
+key is refused by the vendor or person it sits in, and so is anything listed twice, because a
 counterparty id that resolved to two vendors would pick one of them silently.
 
 Ids win. A vendor's name is a label; what resolves a row is its Mercury
@@ -110,10 +110,15 @@ class Vendors:
         return tuple(cid for cid, owner in self.counterparties.items() if owner == vendor)
 
 
-_VENDOR_KEYS = ("counterparty", "reimbursement")
+_VENDOR_KEYS = ("name", "counterparty", "reimbursement")
 # The key `counterparty` replaced; refused by name so a file written for it says what to change.
 _RENAMED_KEYS = {"card": "counterparty"}
-_PERSON_KEYS = ("party_type", "party")
+_PERSON_KEYS = ("counterparty", "party_type", "party")
+# The old file shapes, each refused with what to write instead.
+_OLD_SHAPES = {
+    "vendors": "vendors are written as `[[vendor]]` tables with a `name`",
+    "people": "people are written as `[[person]]` tables with a `counterparty`",
+}
 
 
 def _strings(value: Any, where: str, problems: list[str]) -> list[str]:
@@ -123,28 +128,40 @@ def _strings(value: Any, where: str, problems: list[str]) -> list[str]:
     return []
 
 
-def _parse_people(table: Any, problems: list[str]) -> dict[str, Party]:
+def _tables(data: dict[str, Any], key: str, problems: list[str]) -> list[Any]:
+    """The `[[key]]` tables of the file; a `[key]` table or a plain value is refused."""
+    value = data.get(key, [])
+    if isinstance(value, list):
+        return value
+    problems.append(f"{key}: must be an array of `[[{key}]]` tables")
+    return []
+
+
+def _parse_people(tables: list[Any], problems: list[str]) -> dict[str, Party]:
     people: dict[str, Party] = {}
-    if not isinstance(table, dict):
-        problems.append("people: must be a table")
-        return people
-    for person_id, entry in table.items():
-        where = f"people.{person_id}"
+    for position, entry in enumerate(tables, start=1):
+        counterparty = entry.get("counterparty") if isinstance(entry, dict) else None
+        named = isinstance(counterparty, str) and counterparty.strip()
+        where = f"person {counterparty!r}" if named else f"person {position}"
         if not isinstance(entry, dict):
             problems.append(f"{where}: must be a table")
             continue
-        problems.extend(f"{where}.{key}: unknown key" for key in sorted(entry.keys() - set(_PERSON_KEYS)))
-        values: list[str] = []
+        problems.extend(f"{where}: {key}: unknown key" for key in sorted(entry.keys() - set(_PERSON_KEYS)))
+        values: dict[str, str] = {}
         for key in _PERSON_KEYS:
             value = entry.get(key)
             if key not in entry:
-                problems.append(f"{where}.{key}: missing")
+                problems.append(f"{where}: {key}: missing")
             elif not (isinstance(value, str) and value.strip()):
-                problems.append(f"{where}.{key}: must be a string, not empty")
+                problems.append(f"{where}: {key}: must be a string, not empty")
             else:
-                values.append(value)
-        if len(values) == len(_PERSON_KEYS):
-            people[person_id] = Party(*values)
+                values[key] = value
+        if len(values) < len(_PERSON_KEYS):
+            continue
+        if values["counterparty"] in people:
+            problems.append(f"{where}: counterparty id {values['counterparty']!r} is listed twice")
+        else:
+            people[values["counterparty"]] = Party(values["party_type"], values["party"])
     return people
 
 
@@ -157,42 +174,49 @@ def _twice(where: str, what: str, value: str, first: str, second: str) -> str:
 def _unknown_keys(entry: dict[str, Any], where: str) -> list[str]:
     """A problem line per key a vendor table may not carry; a renamed key names its new name."""
     return [
-        f"{where}.{key}: renamed; list these ids under `{_RENAMED_KEYS[key]}`"
+        f"{where}: {key}: renamed; list these ids under `{_RENAMED_KEYS[key]}`"
         if key in _RENAMED_KEYS
-        else f"{where}.{key}: unknown key"
+        else f"{where}: {key}: unknown key"
         for key in sorted(entry.keys() - set(_VENDOR_KEYS))
     ]
 
 
-def _parse_vendors_table(vendors: Any, problems: list[str]) -> tuple[tuple[str, ...], dict[str, str], dict[str, str]]:
+def _parse_vendor_tables(
+    tables: list[Any], problems: list[str]
+) -> tuple[tuple[str, ...], dict[str, str], dict[str, str]]:
     """Vendor names in file order, counterparty id -> vendor, and normalised reimbursement name -> vendor."""
     names: list[str] = []
-    seen_names: dict[str, str] = {}
+    # Normalised name -> (position, name as written) of the first vendor so called.
+    seen_names: dict[str, tuple[int, str]] = {}
     counterparties: dict[str, str] = {}
     memos: dict[str, str] = {}
-    if not isinstance(vendors, dict):
-        problems.append("vendors: must be a table")
-        return (), counterparties, memos
-    for name, entry in vendors.items():
-        where = f"vendors.{name}"
-        if not name.strip():
-            problems.append(f"{where}: a vendor name must not be empty")
-            continue
-        if normalise(name) in seen_names:
-            problems.append(f"{where}: {seen_names[normalise(name)]} and {name} are one vendor")
-            continue
-        seen_names[normalise(name)] = name
-        names.append(name)
+    for position, entry in enumerate(tables, start=1):
         if not isinstance(entry, dict):
-            problems.append(f"{where}: must be a table")
+            problems.append(f"vendor {position}: must be a table")
             continue
+        raw_name = entry.get("name")
+        name = raw_name.strip() if isinstance(raw_name, str) else ""
+        where = f"vendor {name!r}" if name else f"vendor {position}"
         problems.extend(_unknown_keys(entry, where))
-        for cid in _strings(entry.get("counterparty", []), f"{where}.counterparty", problems):
+        if "name" not in entry:
+            problems.append(f"{where}: name: missing")
+        elif not name:
+            problems.append(f"{where}: name: must be a string, not empty")
+        elif normalise(name) in seen_names:
+            first_position, first_name = seen_names[normalise(name)]
+            problems.append(
+                f"vendor {position}: name {raw_name!r} is the same vendor as vendor {first_position}, {first_name!r}"
+            )
+            continue
+        else:
+            seen_names[normalise(name)] = (position, name)
+            names.append(name)
+        for cid in _strings(entry.get("counterparty", []), f"{where}: counterparty", problems):
             if cid in counterparties:
                 problems.append(_twice(where, "counterparty id", cid, counterparties[cid], name))
             else:
                 counterparties[cid] = name
-        for memo in _strings(entry.get("reimbursement", []), f"{where}.reimbursement", problems):
+        for memo in _strings(entry.get("reimbursement", []), f"{where}: reimbursement", problems):
             key = normalise(memo)
             if key in memos:
                 problems.append(_twice(where, "reimbursement name", memo, memos[key], name))
@@ -202,17 +226,19 @@ def _parse_vendors_table(vendors: Any, problems: list[str]) -> tuple[tuple[str, 
 
 
 def parse_vendors(text: str, *, source: str) -> Vendors:
-    """Parse `vendors.toml` text; every problem found is named by dotted key, one per line, under `source`."""
+    """Parse `vendors.toml` text; every problem found is named by vendor or person, one per line, under `source`."""
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as error:
         raise VendorsError(f"{source}: not valid TOML: {error}") from error
     problems: list[str] = []
-    problems.extend(f"{key}: unknown key" for key in sorted(data.keys() - {"vendors", "people"}))
-    people = _parse_people(data.get("people", {}), problems)
-    names, counterparties, memos = _parse_vendors_table(data.get("vendors", {}), problems)
+    for key in sorted(data.keys() & _OLD_SHAPES.keys()):
+        problems.append(f"{key}: {_OLD_SHAPES[key]}")
+    problems.extend(f"{key}: unknown key" for key in sorted(data.keys() - {"vendor", "person"} - _OLD_SHAPES.keys()))
+    people = _parse_people(_tables(data, "person", problems), problems)
+    names, counterparties, memos = _parse_vendor_tables(_tables(data, "vendor", problems), problems)
     for cid in sorted(counterparties.keys() & people.keys()):
-        problems.append(f"people.{cid}: {cid!r} is both a vendor's counterparty id and a person")
+        problems.append(f"person {cid!r}: {cid!r} is both a vendor's counterparty id and a person")
     if problems:
         raise VendorsError("\n".join(f"{source}: {problem}" for problem in problems))
     return Vendors(names=names, people=people, counterparties=counterparties, memos=memos)
@@ -235,7 +261,7 @@ class VendorSite:
 
     `suppliers` maps a vendor to its Supplier document's name; `dimension_field`
     is the vendor dimension's fieldname once it is enabled and present on every
-    doctype that carries it, else None; `people_present` is the `[people]`
+    doctype that carries it, else None; `people_present` is the `[[person]]`
     parties whose records exist. `problems` is one line per gap, each naming its
     fix. A gap never fails a run: what it blocks is left blank.
     `own_account_ids` are the books' own Mercury accounts, so a movement

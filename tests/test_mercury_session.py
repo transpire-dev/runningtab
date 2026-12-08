@@ -301,12 +301,19 @@ class _SiteLackingDoctype(_Site):
 
 TWO_PARTY_TYPES = parse_vendors(
     """\
-[vendors.Microsoft]
+[[vendor]]
+name = "Microsoft"
 counterparty = ["cp_workspace"]
 
-[people]
-"cp_member_1" = { party_type = "Shareholder", party = "SH-0001" }
-"cp_member_2" = { party_type = "Employee", party = "EMP-0001" }
+[[person]]
+counterparty = "cp_member_1"
+party_type = "Shareholder"
+party = "SH-0001"
+
+[[person]]
+counterparty = "cp_member_2"
+party_type = "Employee"
+party = "EMP-0001"
 """,
     source="vendors.toml",
 )
@@ -387,7 +394,7 @@ def test_the_bank_line_party_follows_the_one_rule(site, ledger) -> None:
 
 def test_an_own_account_movement_has_no_party_even_when_its_id_is_listed(site, ledger) -> None:
     _site_with_everything(site)
-    listing_own = parse_vendors('[vendors.Microsoft]\ncounterparty = ["acct_chk_2"]', source="vendors.toml")
+    listing_own = parse_vendors('[[vendor]]\nname = "Microsoft"\ncounterparty = ["acct_chk_2"]', source="vendors.toml")
     vendor_site = read_vendor_site(ledger, listing_own, own_account_ids=OWN)
     assert vendor_site.party_for(rows()["txn_transfer_out"]) is None
 

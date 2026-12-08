@@ -716,7 +716,7 @@ def test_an_unlisted_name_is_an_item_until_listed():
 
     listed = untagged_spend(
         vendor_ledgers(charge),
-        vendor_site(vendors_toml='[vendors.Microsoft]\ncounterparty = ["cp_unknown"]\n'),
+        vendor_site(vendors_toml='[[vendor]]\nname = "Microsoft"\ncounterparty = ["cp_unknown"]\n'),
         [],
         VENDORS_NOW,
     )
@@ -889,7 +889,7 @@ def test_an_unusable_dimension_is_reported_in_the_sites_own_words(problem):
 
 def test_a_malformed_vendors_file_is_an_error_section():
     def run() -> Check:
-        parse_vendors("[vendors.Microsoft\n", source="vendors.toml")
+        parse_vendors("[[vendor]\n", source="vendors.toml")
         raise AssertionError("a malformed file must not parse")
 
     check = guarded("untagged-spend", "spend without a vendor, aged", run)
