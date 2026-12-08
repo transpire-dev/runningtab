@@ -35,6 +35,7 @@ import collections
 import dataclasses
 import datetime as dt
 import enum
+import re
 import time
 from collections.abc import Callable, Iterable
 from decimal import Decimal
@@ -67,6 +68,12 @@ WRITTEN = "written"
 CHANGED = "changed since it was read; left"
 CLOSED_SINCE = "closed since it was planned; left"
 NOT_WRITTEN = "not written"
+NOT_WRITTEN_WHEN_READ = "not written when read back"
+DID_NOT_LAND = "the write did not land"
+# Names per `in` filter. `runningtab.period.documents` uses the same bound;
+# its constant is private to that module, so it is not imported.
+IN_CHUNK = 100
+_ANY_TAG = re.compile(r"<[^>]+>")
 _SERVER_ERROR = 500
 
 LINES_NOT_TAGGED = "lines not tagged"
@@ -453,8 +460,7 @@ def _write_vendor(admin: Ledger, verdict: EntryVerdict, field: str, company: str
         # 5xx can come from the proxy after ERPNext committed the save.
         if exc.status is not None and exc.status < _SERVER_ERROR:
             raise
-        reason = f"HTTP {exc.status}: {plain_message(exc.message)}"
-        return _read_back(admin, EntryWrite(verdict, WRITTEN, before), field, reason)
+        return _read_back(admin, EntryWrite(verdict, WRITTEN, before), field, _server_reason(exc))
     except httpx2.TransportError as exc:
         return _read_back(admin, EntryWrite(verdict, WRITTEN, before), field, _transport_reason(exc))
     return EntryWrite(verdict, WRITTEN, before)
@@ -473,11 +479,24 @@ def _read_back(admin: Ledger, write: EntryWrite, field: str, reason: str) -> Ent
     lines = doc.get("accounts") or []
     if lines and all(line.get(field) == write.verdict.supplier for line in lines):
         return write
-    return dataclasses.replace(write, result=f"{NOT_WRITTEN}: {reason}", ledger_before=())
+    # A proxy can answer 504 while the server is still saving, so the write
+    # may land after this read. The snapshot stays, for `half_done` to check.
+    return dataclasses.replace(write, result=f"{NOT_WRITTEN_WHEN_READ}: {reason}")
+
+
+def may_still_land(write: EntryWrite) -> bool:
+    """A write that was sent, whose answer was lost, and that the read-back did not see."""
+    return write.result.startswith(f"{NOT_WRITTEN_WHEN_READ}: ")
 
 
 def _transport_reason(exc: httpx2.TransportError) -> str:
     return str(exc) or type(exc).__name__
+
+
+def _server_reason(exc: FrappeError) -> str:
+    """A 5xx in one line: often a proxy's HTML page rather than a Frappe message, so tags go and length is capped."""
+    text = " ".join(_ANY_TAG.sub(" ", exc.message).split())
+    return f"HTTP {exc.status}: {text[:120]}" if text else f"HTTP {exc.status}"
 
 
 def half_done(
@@ -496,15 +515,17 @@ def half_done(
     until every entry's lines and live GL rows all carry its Supplier and
     those rows hold the same accounts and amounts as before the write. Rows
     are compared by (account, debit, credit) and never by name: a repost
-    replaces the rows, so their names change. Writes whose result is not
-    `WRITTEN` changed nothing and are not checked.
+    replaces the rows, so their names change. A write that may still land
+    (`may_still_land`) is watched too, and one that never does is reported
+    as `DID_NOT_LAND`; any other write that is not `WRITTEN` changed
+    nothing and is not checked.
 
     The default wait outlasts ERPNext's own: v16 runs the repost on the
     `long` queue with a 1500 s timeout (`repost_accounting_ledger.py`,
-    `_enqueue_repost`). Each poll is two paged lists, the pending entries'
-    lines and their GL rows, however many entries are pending.
+    `_enqueue_repost`). Each poll is two paged lists per `IN_CHUNK`
+    entries, their lines and their GL rows.
     """
-    pending = [write for write in written if write.result == WRITTEN]
+    pending = [write for write in written if write.result == WRITTEN or may_still_land(write)]
     deadline = clock() + timeout_s
     while pending:
         wrong = _what_is_wrong(admin, pending, field)
@@ -526,25 +547,30 @@ def _what_is_wrong(admin: Ledger, pending: list[EntryWrite], field: str) -> list
     """
     names = [write.verdict.journal_entry for write in pending]
     vendor_of_line: dict[tuple[str, str], str] = {}
-    for row in admin.iter_all(
-        JOURNAL_ENTRY,
-        # Frappe's v2 list returns one row per child row for `accounts.*`
-        # fields; an un-aliased child `name` would overwrite the entry's.
-        fields=["name as entry", "accounts.name as line", f"accounts.{field} as vendor"],
-        filters=[["name", "in", names]],
-        # The classification's order: by entry, then line position, so one
-        # entry's lines hold still across a page boundary.
-        order_by=f"{PAGE_ORDER}, accounts.idx asc",
-    ):
-        vendor_of_line[(str(row.get("entry") or ""), str(row.get("line") or ""))] = str(row.get("vendor") or "")
     rows_of: dict[str, list[dict[str, Any]]] = {}
-    for row in admin.iter_all(
-        GL_ENTRY,
-        fields=["name", "account", "debit", "credit", "voucher_no", field],
-        filters=[["voucher_type", "=", JOURNAL_ENTRY], ["voucher_no", "in", names], ["is_cancelled", "=", 0]],
-        order_by=PAGE_ORDER,
-    ):
-        rows_of.setdefault(str(row.get("voucher_no") or ""), []).append(row)
+    # In chunks, as `runningtab.period.documents` reads by name: some 250
+    # names fill an 8 kB query string, and past that the site answers 414.
+    for start in range(0, len(names), IN_CHUNK):
+        chunk = names[start : start + IN_CHUNK]
+        for row in admin.iter_all(
+            JOURNAL_ENTRY,
+            # Frappe's v2 list returns one row per child row for `accounts.*`
+            # fields; an un-aliased child `name` would overwrite the entry's.
+            fields=["name as entry", "accounts.name as line", f"accounts.{field} as vendor"],
+            filters=[["name", "in", chunk]],
+            # The classification's order: by entry, then line position, so one
+            # entry's lines hold still across a page boundary.
+            order_by=f"{PAGE_ORDER}, accounts.idx asc",
+        ):
+            key = (str(row.get("entry") or ""), str(row.get("line") or ""))
+            vendor_of_line[key] = str(row.get("vendor") or "")
+        for row in admin.iter_all(
+            GL_ENTRY,
+            fields=["name", "account", "debit", "credit", "voucher_no", field],
+            filters=[["voucher_type", "=", JOURNAL_ENTRY], ["voucher_no", "in", chunk], ["is_cancelled", "=", 0]],
+            order_by=PAGE_ORDER,
+        ):
+            rows_of.setdefault(str(row.get("voucher_no") or ""), []).append(row)
     wrong = []
     for write in pending:
         entry, supplier = write.verdict.journal_entry, write.verdict.supplier
@@ -558,7 +584,11 @@ def _what_is_wrong(admin: Ledger, pending: list[EntryWrite], field: str) -> list
             reasons.append(ROWS_CHANGED)
         if not rows or any(row.get(field) != supplier for row in rows):
             reasons.append(ROWS_NOT_TAGGED)
-        if reasons:
+        if reasons == [LINES_NOT_TAGGED, ROWS_NOT_TAGGED] and may_still_land(write):
+            # Nothing of the write is on the site: it never landed, which is
+            # not a repost that failed.
+            wrong.append((write, f"{DID_NOT_LAND}: lines carry no vendor"))
+        elif reasons:
             wrong.append((write, "; ".join(reasons)))
     return wrong
 

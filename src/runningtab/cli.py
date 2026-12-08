@@ -90,7 +90,9 @@ from runningtab.mercury.categories import (
 )
 from runningtab.mercury.client import BASE_URLS, MercuryClient, MercuryEnv, MercuryError
 from runningtab.mercury.entries import (
+    DID_NOT_LAND,
     NOT_WRITTEN,
+    NOT_WRITTEN_WHEN_READ,
     WRITTEN,
     EntryGroup,
     EntryState,
@@ -100,6 +102,7 @@ from runningtab.mercury.entries import (
     apply_entry_vendors,
     classify_entries,
     half_done,
+    may_still_land,
     repost_refusals,
 )
 from runningtab.mercury.ingest import IngestReport, read_everything, run_snapshot, run_sync
@@ -2851,6 +2854,10 @@ def _write_entries(
                 typer.echo(f"  written  {name}")
             elif write.result.endswith("; left"):
                 typer.echo(f"  left  {name}  {write.result.removesuffix('; left')}")
+            elif may_still_land(write):
+                reason = write.result.removeprefix(f"{NOT_WRITTEN_WHEN_READ}: ")
+                typer.echo(f"  {NOT_WRITTEN_WHEN_READ}  {name}  {reason}; it may still land")
+                _print_rows_before(write)
             elif write.result.startswith(f"{NOT_WRITTEN}: "):
                 typer.echo(f"  {NOT_WRITTEN}  {name}  {write.result.removeprefix(f'{NOT_WRITTEN}: ')}")
             else:
@@ -2872,26 +2879,44 @@ def _write_entries(
 def _check_entries(client: Client, writes: list[EntryWrite], field: str, site_url: str) -> bool:
     """Wait for the repost of every written entry and print what it left; True when all are done.
 
-    When the check cannot read the site, each written entry's rows as read
+    A write that may still land is watched too. When the check cannot read
+    the site, or a person interrupts the wait, each entry's rows as read
     before its write are printed instead, so a person can still compare.
     """
-    done = [write for write in writes if write.result == WRITTEN]
+    done = [write for write in writes if write.result == WRITTEN or may_still_land(write)]
     if not done:
         return True
     try:
         unfinished = half_done(client, done, field)
     except (FrappeError, httpx2.TransportError) as exc:
         typer.echo(f"could not check the written entries: {_site_failure(exc)}")
-        typer.echo("compare each one's ledger rows by hand with these, read before its write:")
-        for write in done:
-            typer.echo(f"  {write.verdict.journal_entry}")
-            _print_rows_before(write)
+        _print_unconfirmed(done)
         return False
+    except KeyboardInterrupt:
+        typer.echo(f"check interrupted; not confirmed: {', '.join(w.verdict.journal_entry for w in done)}")
+        _print_unconfirmed(done)
+        # Re-raised, so the command ends as any interrupted command does.
+        raise
+    landed_not = [(write, why) for write, why in unfinished if why.startswith(DID_NOT_LAND)]
+    half = [(write, why) for write, why in unfinished if not why.startswith(DID_NOT_LAND)]
     if not unfinished:
         typer.echo("every written entry's ledger rows carry the vendor")
         return True
-    typer.echo(f"half done: {len(unfinished)}")
-    for write, why in unfinished:
-        typer.echo(f"  half  {write.verdict.journal_entry}  {why}  {_repost_desk(site_url)}")
-        _print_rows_before(write)
+    if landed_not:
+        # Their rows as read before were printed when the write was reported.
+        typer.echo(f"not landed: {len(landed_not)}")
+        for write, why in landed_not:
+            typer.echo(f"  not landed  {write.verdict.journal_entry}  {why}")
+    if half:
+        typer.echo(f"half done: {len(half)}")
+        for write, why in half:
+            typer.echo(f"  half  {write.verdict.journal_entry}  {why}  {_repost_desk(site_url)}")
+            _print_rows_before(write)
     return False
+
+
+def _print_unconfirmed(done: list[EntryWrite]) -> None:
+    typer.echo("compare each one's ledger rows by hand with these, read before its write:")
+    for write in done:
+        typer.echo(f"  {write.verdict.journal_entry}")
+        _print_rows_before(write)

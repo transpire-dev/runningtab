@@ -858,6 +858,36 @@ def test_each_poll_costs_two_lists_however_many_entries_are_pending(posting_ctx,
     assert joined == {"name asc, accounts.idx asc"}
 
 
+def test_the_check_reads_a_large_backfill_in_chunks_and_checks_every_entry(posting_ctx, ledger, site) -> None:
+    # Some 250 names fill an 8 kB query string; past that the site answers 414.
+    names = [f"JE-{number:03}" for number in range(1, 151)]
+    for name in names:
+        submit(site, name, rows()["txn_card_saas"], "5204", posting_ctx, vendors=("Microsoft", "Microsoft"))
+    # The last entry's repost left one ledger row untagged: the last chunk is read too.
+    site.documents[(GL_ENTRY, f"GL-{names[-1]}-1")][FIELD] = None
+    writes = [
+        EntryWrite(
+            verdict,
+            "written",
+            tuple(
+                (name, doc["account"], Decimal(str(doc["debit"] or 0)), Decimal(str(doc["credit"] or 0)))
+                for name, doc in live_gl_rows(site, verdict.journal_entry).items()
+            ),
+        )
+        for verdict in classify(ledger)
+    ]
+    site.requests.clear()
+    result = half_done(ledger, writes, FIELD, sleep=lambda _s: None, clock=ticking(10_000.0))
+    assert [(write.verdict.journal_entry, why) for write, why in result] == [(names[-1], "ledger rows not tagged")]
+    for doctype, column in ((JOURNAL_ENTRY, "name"), (GL_ENTRY, "voucher_no")):
+        asked = [
+            next(f[2] for f in json.loads(r.url.params["filters"]) if f[0] == column and f[1] == "in")
+            for r in requests_for(site, doctype)
+        ]
+        assert max(len(chunk) for chunk in asked) <= 100
+        assert {name for chunk in asked for name in chunk} == set(names)
+
+
 # --- a write whose outcome is unknown ---------------------------------------
 
 
@@ -895,16 +925,44 @@ def test_a_write_that_commits_then_answers_502_is_written_and_checked(posting_ct
         assert half_done(ledger, [write], FIELD, sleep=lambda _s: None, clock=ticking(10_000.0)) == []
 
 
-def test_a_write_that_fails_502_without_committing_is_not_written(posting_ctx, site) -> None:
+def test_a_write_not_seen_when_read_back_keeps_its_snapshot_and_is_checked(posting_ctx, site) -> None:
+    # A 502 the server answered before saving, or a 504 while it still is:
+    # the read-back cannot tell them apart, so the entry may still land.
     lock_company(site)
     submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
     with Client(
         SITE, transport=httpx2.MockTransport(answering(site, lambda _r: bad_gateway())), retry_delays=()
     ) as ledger:
         (write,) = apply(ledger, classify(ledger))
-    assert write.result.startswith("not written: ")
-    assert "502" in write.result
-    assert all(line.get(FIELD) is None for line in site.documents[(JOURNAL_ENTRY, "JE-1")]["accounts"])
+        assert write.result.startswith("not written when read back: ")
+        assert "502" in write.result
+        assert len(write.ledger_before) == 2
+        assert all(line.get(FIELD) is None for line in site.documents[(JOURNAL_ENTRY, "JE-1")]["accounts"])
+        # It never lands: the check says so, in words that are not a failed repost.
+        assert half_done(ledger, [write], FIELD, sleep=lambda _s: None, clock=ticking(10_000.0)) == [
+            (write, "the write did not land: lines carry no vendor")
+        ]
+
+
+def test_a_write_that_lands_during_the_wait_is_verified(posting_ctx, site) -> None:
+    lock_company(site)
+    submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
+    in_flight: list[httpx2.Request] = []
+
+    def still_saving(request: httpx2.Request) -> httpx2.Response:
+        in_flight.append(request)
+        return httpx2.Response(504, text="<html>504 Gateway Time-out</html>")
+
+    def lands_then_reposts(_seconds: float) -> None:
+        if in_flight:
+            site.handler(in_flight.pop())
+            repost(site, "JE-1")
+
+    with Client(SITE, transport=httpx2.MockTransport(answering(site, still_saving)), retry_delays=()) as ledger:
+        (write,) = apply(ledger, classify(ledger))
+        assert write.result.startswith("not written when read back: HTTP 504")
+        assert half_done(ledger, [write], FIELD, sleep=lands_then_reposts, clock=ticking(1.0)) == []
+    assert all(line[FIELD] == "Microsoft" for line in site.documents[(JOURNAL_ENTRY, "JE-1")]["accounts"])
 
 
 def test_a_transport_error_on_the_write_and_on_the_reread_stops_the_run(posting_ctx, site) -> None:
@@ -932,18 +990,24 @@ def test_a_transport_error_on_the_write_and_on_the_reread_stops_the_run(posting_
     assert [r.url.path.split("/")[-1] for r in puts(site)] == ["JE-1"]
 
 
-def test_a_transport_error_before_the_write_is_not_written(posting_ctx, site) -> None:
+@pytest.mark.parametrize("failing", ["/Company/Example Co", "/GL Entry"])
+def test_a_transport_error_before_the_write_is_not_written(posting_ctx, site, failing: str) -> None:
+    # The lock read, or the snapshot read: nothing was sent, so nothing can land.
     lock_company(site)
     submit(site, "JE-1", rows()["txn_card_saas"], "5204", posting_ctx)
+    planned = False
 
     def handler(request: httpx2.Request) -> httpx2.Response:
-        if request.url.path.endswith("/Company/Example%20Co") or request.url.path.endswith("/Company/Example Co"):
+        if planned and request.url.path.replace("%20", " ").endswith(failing):
             raise httpx2.ConnectError("connection reset", request=request)
         return site.handler(request)
 
     with Client(SITE, transport=httpx2.MockTransport(handler), retry_delays=()) as ledger:
-        (write,) = apply(ledger, classify(ledger))
+        verdicts = classify(ledger)
+        planned = True
+        (write,) = apply(ledger, verdicts)
     assert write.result == "not written: connection reset"
+    assert write.ledger_before == ()
     assert puts(site) == []
 
 
