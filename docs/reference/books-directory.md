@@ -124,11 +124,15 @@ reimbursement = ["JetBrains s.r.o."]
 
 | Key | Meaning |
 | --- | --- |
-| `vendors.<name>.card` | Mercury counterparty ids of card payments to this vendor. |
+| `vendors.<name>.card` | Mercury counterparty ids of this vendor: card merchants, and wire or ACH recipients once listed. |
 | `vendors.<name>.reimbursement` | Merchant names as they appear in a reimbursement memo (`Reimbursement for expense at <name>`). Case and runs of spaces are ignored. |
 | `people.<id>` | A member repaid by reimbursement, keyed by Mercury counterparty id: the ERPNext `party_type` and `party` of the person, created by hand. |
 
-Ids win: a vendor's name is a label, and a card id resolves the same whatever Mercury calls the merchant today. Each card id, reimbursement name and person id may appear once in the whole file. Listing one twice, under two vendors or as both a card id and a person, is refused when the file loads, as is any unknown key.
+A payment carries a vendor when its counterparty id is listed, whatever its kind or sign: a card charge, a refund, a wire or an ACH payment. A reimbursement paid out carries the vendor its memo's merchant is listed under; a reimbursement paid back carries none. A movement between the books' own Mercury accounts never carries a vendor, even if its id is listed.
+
+Only card rows and reimbursements paid out are reported while their name is unlisted. An unlisted wire or ACH payment stays blank and is not reported, because it may be capital, a transfer or payroll; list its counterparty id when it is a vendor.
+
+Ids win: a vendor's name is a label, and a counterparty id resolves the same whatever Mercury calls the merchant today. Each card id, reimbursement name and person id may appear once in the whole file. Listing one twice, under two vendors or as both a card id and a person, is refused when the file loads, as is any unknown key.
 
 ## Chart document
 

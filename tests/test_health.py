@@ -48,6 +48,7 @@ from runningtab.period import PeriodError
 from runningtab.vendors import VendorSite, parse_vendors
 from tests.conftest import example_vendors
 from tests.test_mercury import fixture, parse_accounts, parse_credit_accounts, parse_transactions
+from tests.test_mercury_vouchers import OWN_ACCOUNTS
 from tests.test_mercury_vouchers import rows as voucher_rows
 
 CHECKING = "5f1b2a4c-9d6e-4c2f-8a10-3b7d5e9f1c02"
@@ -672,6 +673,7 @@ def vendor_site(
         dimension_field=dimension_field,
         people_present=frozenset(),
         problems=problems,
+        own_account_ids=frozenset(OWN_ACCOUNTS),
     )
 
 
@@ -816,6 +818,24 @@ def test_an_item_ages_by_its_oldest_transaction():
 
     assert check.outcome is Outcome.FAIL
     assert "20d" in check.detail[0]
+
+
+def test_an_unlisted_wire_is_no_item():
+    # A wire may be capital, a transfer or payroll; it is not known to be
+    # vendor spend until the file lists its counterparty.
+    payroll = voucher_rows()["txn_wire_payroll"]
+    verdict = entry_verdict(
+        "JE-1",
+        None,
+        group=EntryGroup.ON_PURPOSE,
+        transaction_ids=(payroll.id,),
+        reason="outgoingPayment: not a card charge or reimbursement",
+    )
+
+    check = untagged_spend(vendor_ledgers(payroll), vendor_site(), [verdict], VENDORS_NOW)
+
+    assert check.outcome is Outcome.PASS
+    assert check.detail == ()
 
 
 def test_no_dimension_is_an_error_section():

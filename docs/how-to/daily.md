@@ -51,7 +51,7 @@ You can also code during reconciliation. A reconciled Bank Transaction, or one w
 
 ## Name a vendor
 
-A books directory with a `vendors.toml` records each payment's vendor. Sync never guesses one: a payment whose name the file does not list keeps a blank vendor, and the `unlisted` block says why. Each line names a gap and the rows it covers:
+A books directory with a `vendors.toml` records each payment's vendor. Sync never guesses one: a payment whose counterparty or memo merchant the file does not list keeps a blank vendor. A card charge or a reimbursement paid out with an unlisted name is reported in the `unlisted` block. A wire or ACH payment carries a vendor once its counterparty id is listed, and until then stays blank without a report, because it may be capital, a transfer or payroll. Each line names a gap and the rows it covers:
 
 ```sh
 runningtab vendors unlisted --target books
@@ -84,7 +84,7 @@ Health reads only and prints seven sections, or eight when the books directory h
 
 - `balance invariant`: Checks account transaction totals against Mercury balances.
 - `uncoded spend, aged`: Fails when uncoded, settled, non-transfer rows exceed 14 days.
-- `spend without a vendor, aged`: Only with a `vendors.toml`. Lists card charges and reimbursements whose ledger entry does not carry its vendor, and fails when an item is older than 14 days. It sits after `uncoded spend, aged`.
+- `spend without a vendor, aged`: Only with a `vendors.toml`. Lists card charges, reimbursements paid out and payments to a listed counterparty whose ledger entry does not carry its vendor, and fails when an item is older than 14 days. It sits after `uncoded spend, aged`.
 - `suspense contents`: Reports the contents and age of suspense account `5299`.
 - `pending resolution, aged`: Reports the contents and age of the account the chart tags `pending-resolution`. Fails when the account has held a balance for over 90 days.
 - `webhook subscription health`: Currently unavailable because the check is not built.
@@ -99,7 +99,7 @@ Each item in `spend without a vendor, aged` names its fix:
 - An entry that names a different vendor, or traces to transactions naming different vendors: a person decides which.
 - An untagged entry dated in a closed period: it waits for the reopen procedure.
 
-An item ages from its oldest transaction. A site without the vendor dimension reports an error that names `runningtab vendors install-dimension`, and a malformed `vendors.toml` reports one that names the file. A books directory with no `vendors.toml` has no such section and is unchanged.
+An item ages from its oldest transaction. A site whose vendor dimension cannot be used reports an error in the site's own words: a missing dimension names `runningtab vendors install-dimension`, and a read the credential may not make names `runningtab access provision`. A malformed `vendors.toml` reports one that names the file. A books directory with no `vendors.toml` has no such section and is unchanged.
 
 Because webhook health is unavailable, `--strict` always exits `1`.
 

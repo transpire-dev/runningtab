@@ -5,9 +5,24 @@ posting reads, so it is read as strictly as `books.toml`: an unknown or missing
 key is refused by its dotted name, and so is anything listed twice, because a
 card id that resolved to two vendors would pick one of them silently.
 
-Ids win. A vendor's name is a label; what resolves a card row is its Mercury
+Ids win. A vendor's name is a label; what resolves a row is its Mercury
 counterparty id, and what resolves a reimbursement is the merchant its memo
 names, compared with case and runs of whitespace ignored.
+
+Two questions decide every vendor, and each has one answer here that every
+caller uses -- drafts, bank-line parties, the unlisted report, health and the
+backfill alike:
+
+- `Vendors.vendor_for` (and `VendorSite.vendor_for`): which vendor a row
+  carries, if any. A row whose counterparty id the file lists carries that
+  vendor, whatever its kind or sign: a card charge, a refund, a wire or an
+  ACH payment. A reimbursement paid out carries the vendor its memo's
+  merchant is listed under. Nothing else does, and a movement between the
+  books' own accounts never does.
+- `expects_vendor`: whether a row is known to be vendor spend even when no
+  vendor resolves, and so is reported until the file names it. Only a card
+  row and a reimbursement paid out are; an unlisted wire may be capital, a
+  transfer or payroll, so it is left blank and not reported.
 """
 
 from __future__ import annotations
@@ -62,11 +77,20 @@ class Vendors:
     cards: Mapping[str, str]
     memos: Mapping[str, str]
 
-    def vendor_for(self, transaction: Transaction) -> str | None:
-        """The vendor a row was paid to, or None when the file does not name it."""
+    def vendor_for(self, transaction: Transaction, *, own_account_ids: Iterable[str]) -> str | None:
+        """The vendor a row carries, or None: the one answer to that question; see the module docstring.
+
+        A reimbursement resolves by its memo alone, and only when money went
+        out: its counterparty is the person repaid, never the merchant, and
+        money coming back is not a payment to anyone. Any other row resolves
+        by its counterparty id, whatever its kind or sign. A movement between
+        our own accounts never resolves, even if its id were listed.
+        """
+        if transaction.amount == 0 or is_internal_transfer(transaction, own_account_ids):
+            return None
         if transaction.kind == REIMBURSEMENT_KIND:
             merchant = memo_merchant(transaction.external_memo)
-            return self.vendor_for_memo(merchant) if merchant else None
+            return self.vendor_for_memo(merchant) if merchant and transaction.amount < 0 else None
         if transaction.counterparty_id is None:
             return None
         return self.cards.get(transaction.counterparty_id)
@@ -198,6 +222,8 @@ class VendorSite:
     doctype that carries it, else None; `people_present` is the `[people]`
     parties whose records exist. `problems` is one line per gap, each naming its
     fix. A gap never fails a run: what it blocks is left blank.
+    `own_account_ids` are the books' own Mercury accounts, so a movement
+    between them never resolves to a vendor.
     """
 
     vendors: Vendors
@@ -205,18 +231,25 @@ class VendorSite:
     dimension_field: str | None
     people_present: frozenset[Party]
     problems: tuple[str, ...]
+    own_account_ids: frozenset[str]
+
+    def vendor_for(self, transaction: Transaction) -> str | None:
+        """`Vendors.vendor_for` with this run's own accounts."""
+        return self.vendors.vendor_for(transaction, own_account_ids=self.own_account_ids)
 
     def supplier_for(self, transaction: Transaction) -> str | None:
         """The Supplier document a row's vendor is, or None when the vendor or its Supplier is unknown."""
-        vendor = self.vendors.vendor_for(transaction)
+        vendor = self.vendor_for(transaction)
         return self.suppliers.get(vendor) if vendor is not None else None
 
     def party_for(self, transaction: Transaction) -> Party | None:
         """The party a row's bank line names.
 
         A reimbursement paid its person, never the merchant, so its party is
-        that person when their record is on the site and otherwise None.
-        Any other row's party is its vendor's Supplier.
+        that person when their record is on the site and otherwise None. That
+        holds whatever its sign: the person is the counterparty Mercury names,
+        not a vendor read from a memo, so a reimbursement paid back to us
+        names the same person. Any other row's party is its vendor's Supplier.
         """
         if transaction.kind == REIMBURSEMENT_KIND:
             person = self.vendors.person_for(transaction)
@@ -245,12 +278,14 @@ class Unlisted:
     oldest_days: int
 
 
-def is_vendor_spend(transaction: Transaction, own_account_ids: Iterable[str]) -> bool:
-    """Whether a row is money that moved with a vendor, and so needs that vendor named.
+def expects_vendor(transaction: Transaction, own_account_ids: Iterable[str]) -> bool:
+    """Whether a row is known to need a vendor even when none resolves; see the module docstring.
 
     A card row of either sign counts: a refund from a vendor offsets its
     charge in that vendor's total. A reimbursement counts only when money
-    went out. A movement between our own accounts never counts.
+    went out. A movement between our own accounts never counts. A wire or
+    ACH payment does not: it may be capital, a transfer or payroll, and it
+    carries a vendor only once the file lists its counterparty.
     """
     if transaction.amount == 0 or is_internal_transfer(transaction, own_account_ids):
         return False
@@ -268,8 +303,8 @@ def unlisted(
 ) -> list[Unlisted]:
     """Spend `vendors` does not name, grouped by what to paste into the file, oldest first.
 
-    What counts is `is_vendor_spend`: a card refund needs its vendor named
-    just as the charge does.
+    What counts is `expects_vendor`: a card refund needs its vendor named
+    just as the charge does, and an unlisted wire is not reported.
 
     A reimbursement can yield both a memo gap and a person gap: the file may
     know the merchant but not who was repaid, or the reverse.
@@ -285,17 +320,17 @@ def unlisted(
         found[key] = (first, [*ids, transaction.id], max(oldest, age))
 
     for transaction in transactions:
-        if not transaction.is_postable or not is_vendor_spend(transaction, own):
+        if not transaction.is_postable or not expects_vendor(transaction, own):
             continue
         if transaction.kind == CARD_KIND:
-            if vendors.vendor_for(transaction) is None:
+            if vendors.vendor_for(transaction, own_account_ids=own) is None:
                 label = transaction.counterparty_name or transaction.bank_description or "(unnamed)"
                 note(Gap.CARD_NAME, label, transaction.counterparty_id, transaction)
             continue
         merchant = memo_merchant(transaction.external_memo)
         if merchant is None:
             note(Gap.MEMO_UNREADABLE, (transaction.external_memo or "").strip() or "(no memo)", None, transaction)
-        elif vendors.vendor_for_memo(merchant) is None:
+        elif vendors.vendor_for(transaction, own_account_ids=own) is None:
             note(Gap.MEMO_NAME, merchant, None, transaction)
         if vendors.person_for(transaction) is None:
             label = transaction.counterparty_name or transaction.counterparty_id or "(unnamed)"

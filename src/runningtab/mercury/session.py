@@ -8,7 +8,7 @@ payloads alone.
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from icedcoffee_sync.erpnext.accounts import read_chart
@@ -73,6 +73,14 @@ def posting_context(
     lock = read_visible_lock(ledger, company, Profile.BOT)
     account_names = {a.number: a.document_name for a in read_chart(ledger, company) if a.number}
     mercury_names = {a.id: a.name for a in mercury.accounts()} if mercury is not None else {}
+    vendor_site = None
+    if vendors is not None:
+        if mercury is None:
+            raise ValueError("vendors need the Mercury accounts, so a movement between them never names a vendor")
+        # The credit accounts too: `/accounts` omits them, and a card autopay
+        # moves money between checking and one of them.
+        own = [*mercury_names, *(credit.id for credit in mercury.credit_accounts())]
+        vendor_site = read_vendor_site(ledger, vendors, own_account_ids=own, target=target)
     pending = pending_resolution_account(chart)
     return PostingContext(
         company=company,
@@ -82,7 +90,7 @@ def posting_context(
         chart=Chart.load(accounts, pending_resolution=pending.number if pending is not None else None),
         mercury_account_names=mercury_names,
         lock=lock,
-        vendor_site=read_vendor_site(ledger, vendors, target=target) if vendors is not None else None,
+        vendor_site=vendor_site,
     )
 
 
@@ -200,13 +208,20 @@ def _read_people(ledger: Client, vendors: Vendors, problems: list[str], reader: 
 
 
 def read_vendor_site(
-    ledger: Client, vendors: Vendors, *, target: Target | None = None, profile: Profile = Profile.BOT
+    ledger: Client,
+    vendors: Vendors,
+    *,
+    own_account_ids: Iterable[str],
+    target: Target | None = None,
+    profile: Profile = Profile.BOT,
 ) -> VendorSite:
     """Everything the vendor logic needs from the site, read once so no later step asks again.
 
     Missing setup is a problem line, never an error: posting carries on and
-    leaves the vendor blank where it cannot be established. `target` and
-    `profile` say which credential is reading, so a refused read names the
+    leaves the vendor blank where it cannot be established. `own_account_ids`
+    are the books' Mercury accounts, every one, credit accounts included: a
+    movement between them never names a vendor. `target` and `profile` say
+    which credential is reading, so a refused read names the
     `access provision` command that grants it.
     """
     reader = _Reader(target, profile)
@@ -225,4 +240,5 @@ def read_vendor_site(
         dimension_field=dimension_field,
         people_present=people,
         problems=tuple(problems),
+        own_account_ids=frozenset(own_account_ids),
     )
