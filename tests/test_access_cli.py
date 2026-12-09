@@ -20,7 +20,7 @@ from typer.testing import CliRunner
 
 import runningtab.access as access_module
 import runningtab.cli as cli_module
-from runningtab.access import KeyRotationFailedError, ProvisionReport
+from runningtab.access import KeyRotationFailedError, ProvisionReport, ProvisionStepFailedError
 from runningtab.period import PeriodError
 from runningtab.period.fence import LOCK_FIELDS, FenceProof
 from tests.conftest import EXAMPLE_BOOKS
@@ -379,6 +379,29 @@ def test_provision_warns_after_rotation_when_minting_the_key_itself_fails(
     assert stored == []
     assert "minting a fresh key" in result.output.lower()
     assert "already rotated" in result.output.lower()
+
+
+def test_provision_names_the_failed_step_and_says_the_key_did_not_rotate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        cli_module,
+        "provision",
+        lambda client, *_: (_ for _ in ()).throw(
+            ProvisionStepFailedError("granting Custom Field to 'Books Reader'", RuntimeError("OperationalError"))
+        ),
+    )
+    stored = _stub_storer(monkeypatch)
+
+    result = runner.invoke(cli_module.app, ["access", "provision", "--target", "books", "--profile", "reader", "--yes"])
+
+    assert result.exit_code == 1
+    assert stored == []
+    assert "FAILED: granting Custom Field to 'Books Reader': RuntimeError: OperationalError" in result.output
+    assert "has not rotated" in result.output
+    assert "already rotated" not in result.output
+    assert "runningtab access provision --target books --profile reader" in result.output
+    assert "Traceback" not in result.output
 
 
 def test_provision_never_mints_a_secret_when_company_resolution_fails(monkeypatch: pytest.MonkeyPatch) -> None:
