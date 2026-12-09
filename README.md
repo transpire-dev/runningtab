@@ -20,13 +20,15 @@ Every command's flags, defaults and exit codes are in `runningtab <command> --he
 
 ## Installation
 
-Requires Python 3.14. To include pre-releases:
+Requires Python 3.14.
 
 ```sh
-pip install --pre runningtab
+pip install runningtab
 # or
-uv add --prerelease allow runningtab
+uv add runningtab
 ```
+
+Every push to `main` also publishes a development build; add `--pre` (pip) or `--prerelease allow` (uv) to take those.
 
 runningtab ships no books. Every command reads a books directory you keep in
 git, named by `--books DIR` or `RUNNINGTAB_BOOKS`;

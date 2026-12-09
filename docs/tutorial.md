@@ -11,7 +11,7 @@ You need Python 3.14, a disposable ERPNext site with one Company, and an adminis
 Install `runningtab`:
 
 ```sh
-pip install --pre runningtab
+pip install runningtab
 ```
 
 ## Copy and configure the books
