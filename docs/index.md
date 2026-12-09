@@ -16,7 +16,7 @@ The recurring work is to sync the bank, reconcile transactions, check health, an
 
 ## Early software
 
-runningtab is at version 0.1.0, a pre-release. The Mercury webhook receiver is not built yet.
+runningtab is at version 0.1.0, its first release. The Mercury webhook receiver is not built yet.
 
 ## What you need
 
@@ -25,7 +25,7 @@ You need Python 3.14, an ERPNext site and a disposable test site, a Mercury acco
 Install with:
 
 ```sh
-pip install --pre runningtab
+pip install runningtab
 ```
 
 ## Read next
