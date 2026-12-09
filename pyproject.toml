@@ -1,6 +1,6 @@
 [project]
 name = "runningtab"
-version = "0.1.0"
+version = "0.1.1"
 description = "Keep a company's books in ERPNext: apply a chart of accounts, ingest the bank, close the quarter"
 readme = "README.md"
 authors = [{ name = "Gavin Carothers", email = "gavin@carothers.name" }]
