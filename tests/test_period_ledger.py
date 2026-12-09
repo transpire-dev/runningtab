@@ -147,6 +147,30 @@ def test_a_year_naming_this_company_among_several_is_kept():
     assert [y.name for y in years] == ["2026"]
 
 
+def test_a_year_created_for_another_company_mid_read_is_not_taken_as_unrestricted():
+    class _YearAppearsLate(_FiscalYearReader):
+        """The plain listing pages lazily, as the real client's does.
+
+        Another company's year is created after the companies were read, so
+        a listing still being consumed then would show it with no company.
+        """
+
+        def iter_all(self, doctype: str, **kwargs: Any) -> Any:
+            if "companies.company" in kwargs["fields"]:
+                return super().iter_all(doctype, **kwargs)
+            self.list_calls.append(kwargs)
+            return self._years()
+
+        def _years(self) -> Any:
+            yield from self.listing
+            if len(self.list_calls) > 1:
+                yield _fy_row("2027", "2027-01-01", "2027-12-31")
+
+    client = _YearAppearsLate([_fy_row("2026", "2026-01-01", "2026-12-31")], {})
+    years = read_fiscal_years(client, "Transpire")
+    assert [y.name for y in years] == ["2026"]
+
+
 @pytest.mark.parametrize("drop_childless", [False, True])
 def test_the_years_companies_are_read_in_one_listing_with_no_get_per_year(drop_childless):
     listing = [_fy_row(str(year), f"{year}-01-01", f"{year}-12-31") for year in range(2020, 2027)]

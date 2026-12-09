@@ -177,8 +177,13 @@ def read_fiscal_years(client: _Reader, company: str) -> list[FiscalYear]:
     of nulls or not at all is not known, and the rule gives the same answer
     either way, because such a year names no company.
     """
-    rows = client.iter_all(
-        "Fiscal Year", fields=["name", "year_start_date", "year_end_date"], filters=[["disabled", "=", 0]]
+    # Read to the end before the companies are: a year another company creates
+    # between the two reads would otherwise arrive here with no company rows
+    # and pass as one that applies to every company.
+    rows = list(
+        client.iter_all(
+            "Fiscal Year", fields=["name", "year_start_date", "year_end_date"], filters=[["disabled", "=", 0]]
+        )
     )
     named: dict[str, set[str]] = {}
     for link in client.iter_all(
