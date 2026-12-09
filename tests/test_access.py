@@ -5,9 +5,10 @@ retry from scratch if any of them fails. `generate_keys` is not: Frappe
 rotates the live secret unconditionally, with no dry-run and no read-back.
 These tests pin that only a `generate_keys` failure comes back as
 `KeyRotationFailedError`, the type `runningtab.cli.access_provision` catches to
-route into its "already rotated, re-run now" recovery message -- everything
-before it must propagate bare, so that message is never shown for a failure
-that never touched the live secret at all.
+route into its "already rotated, re-run now" recovery message. Everything
+before it comes back as `ProvisionStepFailedError`, naming the step in
+flight, so that message is never shown for a failure that never touched the
+live secret at all.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from runningtab.access import (
     READER_GRANTS,
     READER_PROHIBITED,
     KeyRotationFailedError,
+    ProvisionStepFailedError,
     check_credential,
     check_reader_credential,
     missing_grants_report,
@@ -90,8 +92,7 @@ def test_provision_wraps_a_generate_keys_failure_as_key_rotation_failed() -> Non
     assert client.calls[-1] == _GENERATE_KEYS
 
 
-def test_provision_lets_an_earlier_failure_propagate_unwrapped() -> None:
-    # A failure before generate_keys has not touched the live secret at
+def test_provision_names_the_role_step_when_it_fails_before_the_key_rotates() -> None:
     class _BrokenRoleClient(_FakeClient):
         def get(self, doctype: str, name: str) -> Any:
             if doctype == "Role":
@@ -100,9 +101,63 @@ def test_provision_lets_an_earlier_failure_propagate_unwrapped() -> None:
 
     client = _BrokenRoleClient()
 
-    with pytest.raises(RuntimeError, match="transport error"):
+    with pytest.raises(ProvisionStepFailedError, match="transport error") as raised:
         provision(client, BOT)
 
+    assert raised.value.step == f"reconciling the role {BOT.role!r}"
+    assert not isinstance(raised.value, KeyRotationFailedError)
+    assert _GENERATE_KEYS not in client.calls
+
+
+def test_provision_names_the_grant_in_flight_when_one_fails() -> None:
+    doomed = BOT.grants[2]
+
+    class _BrokenGrantClient(_FakeClient):
+        def call(self, dotted_path: str, params: dict[str, Any] | None = None) -> Any:
+            target = (doomed.doctype, doomed.permlevel)
+            if dotted_path.endswith(".update") and params and (params["doctype"], params["permlevel"]) == target:
+                raise RuntimeError("OperationalError")
+            return super().call(dotted_path, params)
+
+    client = _BrokenGrantClient()
+
+    with pytest.raises(ProvisionStepFailedError, match="RuntimeError: OperationalError") as raised:
+        provision(client, BOT)
+
+    (label,) = _expected_labels([doomed])
+    assert raised.value.step == f"granting {label} to {BOT.role!r}"
+    assert _GENERATE_KEYS not in client.calls
+
+
+def test_provision_names_the_revoke_step_when_it_fails() -> None:
+    class _BrokenRevokeClient(_FakeClient):
+        def call(self, dotted_path: str, params: dict[str, Any] | None = None) -> Any:
+            if dotted_path == f"{_PERMISSION_MANAGER}.get_permissions":
+                raise RuntimeError("transport error")
+            return super().call(dotted_path, params)
+
+    client = _BrokenRevokeClient()
+
+    with pytest.raises(ProvisionStepFailedError) as raised:
+        provision(client, BOT)
+
+    assert raised.value.step == f"revoking grants {BOT.role!r} should not hold"
+    assert _GENERATE_KEYS not in client.calls
+
+
+def test_provision_names_the_user_step_when_it_fails() -> None:
+    class _BrokenUserClient(_FakeClient):
+        def get(self, doctype: str, name: str) -> Any:
+            if doctype == "User":
+                raise RuntimeError("transport error")
+            return super().get(doctype, name)
+
+    client = _BrokenUserClient()
+
+    with pytest.raises(ProvisionStepFailedError) as raised:
+        provision(client, BOT)
+
+    assert raised.value.step == f"reconciling the user {BOT.user!r}"
     assert _GENERATE_KEYS not in client.calls
 
 

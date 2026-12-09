@@ -218,6 +218,19 @@ class KeyRotationFailedError(RuntimeError):
     """
 
 
+class ProvisionStepFailedError(RuntimeError):
+    """A step of `provision` before `generate_keys` failed; the live secret has not rotated.
+
+    `step` names the work in flight ("granting Custom Field to 'Books Bot'"),
+    so the person running it learns which request the site refused. Every
+    such step is idempotent, so running `provision` again is the recovery.
+    """
+
+    def __init__(self, step: str, cause: Exception) -> None:
+        super().__init__(f"{step}: {type(cause).__name__}: {cause}")
+        self.step = step
+
+
 @dataclasses.dataclass(frozen=True)
 class ProvisionReport:
     """What `provision` changed, and the bot's freshly minted credential."""
@@ -258,11 +271,27 @@ def provision(client: _ProvisionClient, policy: Policy) -> ProvisionReport:
     Idempotent up to the key: grants are rewritten in full, stray grants and
     roles revoked, a disabled role or user re-enabled. A role without desk
     access makes the user a Website User, which the REST API serves fine.
+
+    Raises:
+        ProvisionStepFailedError: a step before the key was minted failed;
+            the live secret has not rotated.
+        KeyRotationFailedError: minting the key failed; assume it rotated.
     """
-    role: RoleChange = ensure_role(client, policy.role)
-    sent = {_grant_label(g.doctype, g.permlevel): grant(client, policy.role, g) for g in policy.grants}
-    revoked = revoke_grants_except(client, policy.role, keep=frozenset((g.doctype, g.permlevel) for g in policy.grants))
-    user = ensure_user(client, policy.user, first_name=policy.first_name, roles=frozenset({policy.role}))
+    try:
+        step = f"reconciling the role {policy.role!r}"
+        role: RoleChange = ensure_role(client, policy.role)
+        sent: dict[str, list[tuple[str, str]]] = {}
+        for g in policy.grants:
+            label = _grant_label(g.doctype, g.permlevel)
+            step = f"granting {label} to {policy.role!r}"
+            sent[label] = grant(client, policy.role, g)
+        step = f"revoking grants {policy.role!r} should not hold"
+        keep = frozenset((g.doctype, g.permlevel) for g in policy.grants)
+        revoked = revoke_grants_except(client, policy.role, keep=keep)
+        step = f"reconciling the user {policy.user!r}"
+        user = ensure_user(client, policy.user, first_name=policy.first_name, roles=frozenset({policy.role}))
+    except Exception as exc:
+        raise ProvisionStepFailedError(step, exc) from exc
     try:
         keys = generate_keys(client, policy.user)
     except Exception as exc:

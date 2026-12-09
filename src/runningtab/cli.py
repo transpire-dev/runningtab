@@ -45,6 +45,7 @@ from runningtab.access import (
     KeyRotationFailedError,
     Policy,
     ProvisionReport,
+    ProvisionStepFailedError,
     check_credential,
     check_reader_credential,
     missing_grants_report,
@@ -726,6 +727,19 @@ def _warn_if_rotation_left_books_broken(target: Target, profile: Profile = Profi
     )
 
 
+def _fail_before_rotation(target: Target, reason: str, profile: Profile) -> NoReturn:
+    # Role, grant and user reconciliation are idempotent and the key is minted
+    # last, so the stored credential still matches the live one: say so, and
+    # give the same command back rather than a traceback.
+    flag = " --profile reader" if profile is Profile.READER else ""
+    typer.echo(f"FAILED: {reason}")
+    typer.echo(
+        f"the {target.value} {profile.value}'s live secret has not rotated; every step so far is safe to repeat: "
+        f"re-run `runningtab access provision --target {target.value}{flag}`"
+    )
+    raise typer.Exit(code=1)
+
+
 def _fail_after_rotation(target: Target, reason: str, profile: Profile = Profile.BOT) -> NoReturn:
     typer.echo(f"FAILED: {reason}")
     _warn_if_rotation_left_books_broken(target, profile)
@@ -912,6 +926,8 @@ def access_provision(
         )
         try:
             report = provision(client, policy)
+        except ProvisionStepFailedError as exc:
+            _fail_before_rotation(target, str(exc), profile)
         except KeyRotationFailedError as exc:
             _fail_after_rotation(target, f"minting a fresh key failed: {exc}", profile)
     _report_provision_result(report)

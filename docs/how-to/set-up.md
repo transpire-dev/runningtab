@@ -172,4 +172,4 @@ Continue with [daily reconciliation](daily.md).
 
 ## Rotating a key
 
-Re-run `access provision` for the identity, adding `--profile reader` for the reader. Each run rotates its live secret and stores the books replacement after checks pass. Failure can leave the stored secret stale; address the reported failure, re-provision, and verify.
+Re-run `access provision` for the identity, adding `--profile reader` for the reader. Each run rotates its live secret and stores the books replacement after checks pass. A failure before the key is minted names the step that failed and says the secret has not rotated; run the command again. A later failure can leave the stored secret stale; address the reported failure, re-provision, and verify.
