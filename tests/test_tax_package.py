@@ -367,6 +367,10 @@ def test_build_tax_package_file_set_and_contents() -> None:
     assert "Delaware" in ca568
     assert "300" in ca568
     assert "June 1" in ca568
+    assert "California disallowances applied for GL account(s): 5212." in ca568
+    disallowance_line = next(line for line in ca568.splitlines() if "California disallowances applied" in line)
+    assert "5212" in disallowance_line
+    assert "5207" not in disallowance_line
 
     # K-1 checks: PII placeholders + exact cent allocations + Item L / Item K capital rollforward
     alice_fed_k1 = pkg1.files["k1/alice-federal-k1.md"].decode("utf-8")
@@ -469,9 +473,10 @@ def test_write_tax_package_draft_and_refusal(tmp_path: pathlib.Path, monkeypatch
         assert hashlib.sha256((target / relpath).read_bytes()).hexdigest() == digest
     assert verified_paths == set(pkg.files)
 
-    # Refuses to overwrite an existing directory
+    # Refuses to overwrite an existing directory without leaving partial staging artifacts
     with pytest.raises(TaxError, match="already exists"):
         write_tax_package(target, pkg, manifest)
+    assert [p.name for p in tmp_path.iterdir()] == ["2026-TAX-DRAFT"]
 
     # Failure mid-write leaves neither destination nor temp directory behind
     failed_target = tmp_path / "2026-TAX-FAILED"
