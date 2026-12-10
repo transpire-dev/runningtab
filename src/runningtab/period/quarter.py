@@ -75,10 +75,11 @@ class Quarter:
 
 @dataclasses.dataclass(frozen=True)
 class TaxYear:
-    """One calendar tax year, optionally capped at an `as_of` date for YTD runs."""
+    """One calendar tax year, optionally bounded by a short first-year `start_date` or `as_of` cutoff."""
 
     year: int
     as_of: dt.date | None = None
+    start_date: dt.date | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.year, bool) or self.year < 1 or self.year > dt.MAXYEAR:
@@ -89,6 +90,11 @@ class TaxYear:
             raise PeriodError(
                 f"as_of date {self.as_of.isoformat()} is outside tax year {self.year} "
                 f"({year_start.isoformat()}..{year_end.isoformat()})"
+            )
+        if self.start_date is not None and not (year_start <= self.start_date <= self.end):
+            raise PeriodError(
+                f"start_date {self.start_date.isoformat()} is outside tax year {self.year} "
+                f"({year_start.isoformat()}..{self.end.isoformat()})"
             )
 
     @classmethod
@@ -102,7 +108,7 @@ class TaxYear:
 
     @property
     def start(self) -> dt.date:
-        return dt.date(self.year, 1, 1)
+        return self.start_date if self.start_date is not None else dt.date(self.year, 1, 1)
 
     @property
     def end(self) -> dt.date:
@@ -145,3 +151,22 @@ def fiscal_year_for(span: PeriodSpan, years: Sequence[FiscalYear]) -> FiscalYear
             f"{', '.join(sorted(y.name for y in touching))}"
         )
     raise PeriodError(f"{span.label}: no ERPNext Fiscal Year covers it; create one first")
+
+
+def resolve_tax_fiscal_year(tax_year: TaxYear, years: Sequence[FiscalYear]) -> tuple[TaxYear, FiscalYear]:
+    """Resolve the ERPNext Fiscal Year for `tax_year`, supporting a short first fiscal year.
+
+    A newly formed entity's first ERPNext Fiscal Year often starts mid-year
+    (e.g. `2026-09-01`..`2026-12-31`). When exactly one Fiscal Year touches
+    `tax_year`, starts inside `tax_year`, and covers through `tax_year.end`,
+    the returned `TaxYear` is bounded to that Fiscal Year's start date.
+    """
+    try:
+        return tax_year, fiscal_year_for(tax_year, years)
+    except PeriodError:
+        touching = [y for y in years if y.start <= tax_year.end and tax_year.start <= y.end]
+        if len(touching) == 1:
+            fy = touching[0]
+            if tax_year.start < fy.start <= tax_year.end and tax_year.end <= fy.end:
+                return TaxYear(tax_year.year, as_of=tax_year.as_of, start_date=fy.start), fy
+        raise

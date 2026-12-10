@@ -13,7 +13,7 @@ from runningtab.period import PeriodError
 from runningtab.period.balances import general_ledger_csv, trial_balance
 from runningtab.period.crosscheck import read_trial_balance_report
 from runningtab.period.ledger import GLRow, index_accounts
-from runningtab.period.quarter import FiscalYear, PeriodSpan, Quarter, TaxYear, fiscal_year_for
+from runningtab.period.quarter import FiscalYear, PeriodSpan, Quarter, TaxYear, fiscal_year_for, resolve_tax_fiscal_year
 from runningtab.period.readiness import draft_blockers, suspense_blockers, unreconciled_blockers
 
 
@@ -72,6 +72,30 @@ def test_tax_year_full_and_partial():
         TaxYear(2026, as_of=dt.date(2025, 12, 31))
     with pytest.raises(PeriodError):
         TaxYear(2026, as_of=dt.date(2027, 1, 1))
+
+
+def test_resolve_short_first_fiscal_year() -> None:
+    short_fy = FiscalYear("2026", dt.date(2026, 9, 1), dt.date(2026, 12, 31))
+    next_fy = FiscalYear("2027", dt.date(2027, 1, 1), dt.date(2027, 12, 31))
+
+    resolved_ty, fy = resolve_tax_fiscal_year(TaxYear(2026, as_of=dt.date(2026, 12, 10)), [short_fy, next_fy])
+    assert fy == short_fy
+    assert resolved_ty.start == dt.date(2026, 9, 1)
+    assert resolved_ty.end == dt.date(2026, 12, 10)
+    assert resolved_ty.is_partial
+
+    # Full-year FY still resolves without changing start
+    full_ty, fy2 = resolve_tax_fiscal_year(TaxYear(2027), [short_fy, next_fy])
+    assert fy2 == next_fy
+    assert full_ty.start == dt.date(2027, 1, 1)
+
+    # Split across two FYs inside the same year is still refused
+    split = [
+        FiscalYear("2026-H1", dt.date(2026, 1, 1), dt.date(2026, 6, 30)),
+        FiscalYear("2026-H2", dt.date(2026, 7, 1), dt.date(2026, 12, 31)),
+    ]
+    with pytest.raises(PeriodError, match="does not fall within a single Fiscal Year"):
+        resolve_tax_fiscal_year(TaxYear(2026), split)
     with pytest.raises(PeriodError):
         TaxYear(0)
     with pytest.raises(PeriodError):

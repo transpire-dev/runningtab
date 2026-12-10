@@ -337,7 +337,8 @@ def _unclosed_quarters_review(client: Any, company: str, tax_year: TaxYear, toda
     unclosed = [
         Quarter(tax_year.year, q)
         for q in (1, 2, 3, 4)
-        if lock.closed_through is None or lock.closed_through < Quarter(tax_year.year, q).end
+        if Quarter(tax_year.year, q).end >= tax_year.start
+        and (lock.closed_through is None or lock.closed_through < Quarter(tax_year.year, q).end)
     ]
     if not unclosed:
         return None
