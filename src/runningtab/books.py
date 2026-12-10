@@ -35,8 +35,9 @@ CHART_FILE = "chart.coa"
 MERCURY_FILE = "mercury.toml"
 FORECAST_FILE = "forecast.toml"
 QBO_FILE = "qbo.toml"
-# Optional, so not in _DATA_FILES: a books directory without it behaves as before.
+# Optional, so not in _DATA_FILES: a books directory without them behaves as before.
 VENDORS_FILE = "vendors.toml"
+TAX_FILE = "tax.toml"
 _DATA_FILES = (CHART_FILE, MERCURY_FILE, FORECAST_FILE, QBO_FILE)
 
 # One path segment: the name namespaces the Mercury ingest's local state.
@@ -112,6 +113,11 @@ class Books:
     def vendors_path(self) -> pathlib.Path:
         """The optional vendor vocabulary; the file may not exist."""
         return self.directory / VENDORS_FILE
+
+    @property
+    def tax_path(self) -> pathlib.Path:
+        """The optional tax schedule config (`tax.toml`); the file may not exist."""
+        return self.directory / TAX_FILE
 
 
 def resolve_books(flag: pathlib.Path | None, environ: Mapping[str, str] = os.environ) -> Books:
