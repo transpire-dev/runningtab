@@ -187,14 +187,28 @@ def render_readiness_report(report: TaxCheckReport, *, is_draft: bool) -> bytes:
     return _join_sections(parts)
 
 
+def _entity_field(value: str | None) -> str:
+    return value if value is not None else "[enter on form]"
+
+
+def _entity_name_and_address(config: TaxConfig) -> str:
+    parts = [p for p in (config.entity.legal_name, config.entity.address) if p]
+    return ", ".join(parts) if parts else "[enter on form]"
+
+
+def _entity_activity(config: TaxConfig) -> str:
+    parts = [p for p in (config.entity.business_activity, config.entity.business_activity_code) if p]
+    return " / ".join(parts) if parts else "[enter on form]"
+
+
 def render_form_1065_worksheet(tax_return: TaxReturn, config: TaxConfig, *, is_draft: bool) -> bytes:
     """Render `form-1065-worksheet.md` covering Page 1, Line 20 statement, Schedules K, L, M-1, M-2, and checklist."""
     year = tax_return.tax_year
     meta_rows = [
-        ["Entity name", "[enter on form]"],
-        ["Employer Identification Number (Box D)", "[enter on form]"],
-        ["Street address, city, state, ZIP", "[enter on form]"],
-        ["Principal business activity / code (Boxes A-C)", "[enter on form]"],
+        ["Entity name", _entity_field(config.entity.legal_name)],
+        ["Employer Identification Number (Box D)", _entity_field(config.entity.ein)],
+        ["Street address, city, state, ZIP", _entity_field(config.entity.address)],
+        ["Principal business activity / code (Boxes A-C)", _entity_activity(config)],
         ["Tax year", f"{year.year} ({year.start.isoformat()} through {year.end.isoformat()})"],
         ["Date business started (Box E)", config.entity.business_start_date.isoformat()],
         ["State of formation", config.entity.state_of_formation],
@@ -323,10 +337,10 @@ def render_ca_568_worksheet(tax_return: TaxReturn, config: TaxConfig, *, is_draf
     year = tax_return.tax_year
 
     meta_rows = [
-        ["LLC name", "[enter on form]"],
-        ["FEIN", "[enter on form]"],
-        ["California SOS File Number", "[enter on form]"],
-        ["Street address, city, state, ZIP", "[enter on form]"],
+        ["LLC name", _entity_field(config.entity.legal_name)],
+        ["FEIN", _entity_field(config.entity.ein)],
+        ["California SOS File Number", _entity_field(config.entity.ca_sos_file_number)],
+        ["Street address, city, state, ZIP", _entity_field(config.entity.address)],
         ["Tax year", f"{year.year} ({year.start.isoformat()} through {year.end.isoformat()})"],
         ["Date business started", config.entity.business_start_date.isoformat()],
         ["State of formation", config.entity.state_of_formation],
@@ -469,8 +483,8 @@ def render_federal_k1(
     year = tax_return.tax_year
     member_cfg = _member_config_map(config)[member.member_id]
     part1_rows = [
-        ["A. Partnership's EIN", "[enter on form]"],
-        ["B. Partnership's name, address, city, state, ZIP", "[enter on form]"],
+        ["A. Partnership's EIN", _entity_field(config.entity.ein)],
+        ["B. Partnership's name, address, city, state, ZIP", _entity_name_and_address(config)],
         ["C. IRS Center where partnership filed return", "[enter on form]"],
     ]
     part2_rows = [
@@ -508,9 +522,9 @@ def render_ca_k1(
     year = tax_return.tax_year
     member_cfg = _member_config_map(config)[member.member_id]
     header_rows = [
-        ["Partnership's FEIN", "[enter on form]"],
-        ["California SOS File Number", "[enter on form]"],
-        ["Partnership's name and address", "[enter on form]"],
+        ["Partnership's FEIN", _entity_field(config.entity.ein)],
+        ["California SOS File Number", _entity_field(config.entity.ca_sos_file_number)],
+        ["Partnership's name and address", _entity_name_and_address(config)],
         ["Member's SSN or ITIN", "[enter on form]"],
         ["Member's name", member.member_name],
         ["Member's address", "[enter on form]"],
