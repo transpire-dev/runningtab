@@ -18,7 +18,7 @@ from fractions import Fraction
 from runningtab.period.balances import AccountBalance, TrialBalance
 from runningtab.period.quarter import TaxYear
 from runningtab.tax import TaxError
-from runningtab.tax.config import AccountTaxMap, MemberConfig, TaxConfig
+from runningtab.tax.config import DEDUCTIBLE_TARGETS, AccountTaxMap, MemberConfig, TaxConfig
 
 _ZERO = Decimal("0.00")
 _CENT = Decimal("0.01")
@@ -58,21 +58,6 @@ _SCHEDULE_L_LIAB_TARGETS: tuple[tuple[str, str, str], ...] = (
     ("schedule_l.17", "17", "Other current liabilities"),
     ("schedule_l.20", "20", "Other liabilities"),
 )
-
-_DEDUCTIBLE_TARGETS: frozenset[str] = frozenset({
-    "income.2",
-    "deductions.9",
-    "deductions.11",
-    "deductions.12",
-    "deductions.13",
-    "deductions.14",
-    "deductions.15",
-    "deductions.16",
-    "deductions.18",
-    "deductions.19",
-    "deductions.20",
-    "schedule_k.13",
-})
 
 
 @dataclasses.dataclass(frozen=True)
@@ -245,7 +230,7 @@ def _compute_pl_accounts(
                     )
                 )
             continue
-        if target in _DEDUCTIBLE_TARGETS:
+        if target in DEDUCTIBLE_TARGETS:
             natural = _cents(line.closing)
             if mapping.deductible_pct == 100:
                 fed_deductible = natural

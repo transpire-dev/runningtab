@@ -3221,7 +3221,7 @@ def tax_export(
     is_draft = (not tax_year.has_ended(today)) or tax_year.is_partial or (not state.report.ok)
     directory = output or pathlib.Path(f"{year}-TAX-DRAFT" if is_draft else f"{year}-TAX")
     try:
-        tax_return = compute_tax_return(state.tb, config, tax_year, allow_draft=allow_draft)
+        tax_return = compute_tax_return(state.tb, config, tax_year, allow_draft=allow_draft and is_draft)
         package = build_tax_package(state.tb, tax_return, state.report, config, is_draft=is_draft)
         manifest = render_tax_manifest(
             tax_return=tax_return,

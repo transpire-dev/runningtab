@@ -25,9 +25,10 @@ from runningtab.period.balances import AccountBalance, TrialBalance
 from runningtab.period.crosscheck import read_trial_balance_report, trial_balance_mismatches
 from runningtab.period.csvfmt import money
 from runningtab.period.ledger import AccountIndex, GLRow
-from runningtab.period.lock import read_lock
+from runningtab.period.lock import read_visible_lock
 from runningtab.period.quarter import FiscalYear, Quarter, TaxYear
 from runningtab.period.readiness import draft_blockers, suspense_blockers, unreconciled_blockers
+from runningtab.site import Profile
 from runningtab.tax.config import TaxConfig
 
 _ZERO = Decimal("0.00")
@@ -332,7 +333,7 @@ def _org_startup_review(tb: TrialBalance, config: TaxConfig) -> TaxFinding | Non
 
 
 def _unclosed_quarters_review(client: Any, company: str, tax_year: TaxYear, today: dt.date) -> TaxFinding | None:
-    lock = read_lock(client, company)
+    lock = read_visible_lock(client, company, Profile.READER)
     unclosed = [
         Quarter(tax_year.year, q)
         for q in (1, 2, 3, 4)

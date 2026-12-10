@@ -8,7 +8,10 @@ from decimal import Decimal
 from fractions import Fraction
 from typing import Any
 
+import pytest
+
 from runningtab.chart import ChartEntry, load_chart_entries, parse_chart_entries, pending_resolution_account
+from runningtab.period import PeriodError
 from runningtab.period.balances import TrialBalance, trial_balance
 from runningtab.period.ledger import AccountIndex, GLRow, index_accounts
 from runningtab.period.quarter import FiscalYear, TaxYear
@@ -261,10 +264,12 @@ class _FakeClient:
         doctypes: dict[str, list[dict[str, Any]]] | None = None,
         tb_rows: list[dict[str, Any]] | None = None,
         closed_through: dt.date | None = dt.date(2026, 12, 31),
+        include_lock_fields: bool = True,
     ) -> None:
         self._doctypes = doctypes or {}
         self._tb_rows = tb_rows if tb_rows is not None else []
         self._closed_through = closed_through
+        self._include_lock_fields = include_lock_fields
         self.calls: list[tuple[str, Any]] = []
 
     def iter_all(self, doctype: str, **kwargs: Any) -> Any:
@@ -277,6 +282,8 @@ class _FakeClient:
     def get(self, doctype: str, name: str) -> Any:
         self.calls.append(("get", (doctype, name)))
         assert doctype == "Company"
+        if not self._include_lock_fields:
+            return {"name": name}
         return {
             "name": name,
             "accounts_frozen_till_date": self._closed_through.isoformat() if self._closed_through else None,
@@ -713,3 +720,33 @@ def test_check_org_startup_costs_below_and_approaching_threshold() -> None:
     )
     assert "4500.00" in report_near.reviews[0].detail
     assert "approaches" in report_near.reviews[0].detail
+
+
+def test_check_raises_period_error_when_company_missing_lock_fields() -> None:
+    entries = load_chart_entries(EXAMPLE_BOOKS.chart_path)
+    index = index_accounts([e.account for e in entries], PERIOD_ABBR)
+    config = _example_config(entries)
+    rows = _je(
+        index,
+        "JV-1",
+        dt.date(2026, 8, 1),
+        [("1111", Decimal("100.00"), Decimal("0.00")), ("4110", Decimal("0.00"), Decimal("100.00"))],
+    )
+    tb = trial_balance(rows, index, _TAX_YEAR, _FY2026)
+    client = _FakeClient(tb_rows=_tb_report_rows(tb, index), include_lock_fields=False)
+
+    with pytest.raises(PeriodError, match="Books Closed Through") as excinfo:
+        run_tax_check(
+            tb=tb,
+            config=config,
+            chart_entries=entries,
+            rows=rows,
+            index=index,
+            client=client,
+            company=_COMPANY,
+            fiscal_year=_FY2026,
+            tax_year=_TAX_YEAR,
+            today=dt.date(2026, 12, 10),
+        )
+    assert "reader" in str(excinfo.value)
+    assert "permlevel 1" in str(excinfo.value)
