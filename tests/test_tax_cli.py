@@ -267,6 +267,33 @@ def test_tax_check_offline_example_books(monkeypatch: pytest.MonkeyPatch) -> Non
     assert "tax.toml" in result.output
 
 
+def test_tax_check_offline_with_target_makes_no_network_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _tripwire(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("offline check with --target must not contact ERPNext or Secret Manager")
+
+    monkeypatch.setattr(cli, "site_config", _tripwire)
+    monkeypatch.setattr(cli, "Client", _tripwire)
+    monkeypatch.setattr("runningtab.site._fetch_test_credential", _tripwire)
+    monkeypatch.setattr("runningtab.site._secret_payload", _tripwire)
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "--books",
+            str(EXAMPLE_BOOKS.directory),
+            "tax",
+            "check",
+            "--target",
+            "books",
+            "--year",
+            "2026",
+            "--offline",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "tax.toml" in result.output
+
+
 def test_tax_check_requires_target_without_offline() -> None:
     result = runner.invoke(
         cli.app,
@@ -450,3 +477,44 @@ def test_tax_check_rejects_invalid_as_of() -> None:
     )
     assert result.exit_code == 2
     assert "--as-of" in result.output
+
+
+def test_tax_export_allow_draft_post_year_end_without_blockers_still_refuses_excluded_activity(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _no_secret_manager(monkeypatch)
+    monkeypatch.setattr(cli, "_today", lambda: dt.date(2027, 2, 15))
+    monkeypatch.chdir(tmp_path)
+    fake = _build_fake_client([
+        (
+            "JV-EXCL-IN",
+            dt.date(2026, 6, 5),
+            [("1310", Decimal("500.00"), Decimal("0.00")), ("1111", Decimal("0.00"), Decimal("500.00"))],
+        ),
+        (
+            "JV-EXCL-OUT",
+            dt.date(2026, 6, 10),
+            [("1111", Decimal("500.00"), Decimal("0.00")), ("1310", Decimal("0.00"), Decimal("500.00"))],
+        ),
+    ])
+    monkeypatch.setattr(cli, "Client", lambda config: fake)
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "--books",
+            str(EXAMPLE_BOOKS.directory),
+            "tax",
+            "export",
+            "--target",
+            "test",
+            "--year",
+            "2026",
+            "--allow-draft",
+        ],
+    )
+    assert result.exit_code == 1
+    assert "0 blocker(s)" in result.output
+    assert "1310" in result.output
+    assert not (tmp_path / "2026-TAX").exists()
+    assert not (tmp_path / "2026-TAX-DRAFT").exists()

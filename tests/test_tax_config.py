@@ -371,6 +371,22 @@ resident_state = "CA"
         )
 
 
+@pytest.mark.parametrize(
+    ("account", "target"),
+    [
+        ("4110", "income.1a"),
+        ("1111", "schedule_l.1"),
+        ("1310", "excluded"),
+    ],
+)
+def test_parse_refuses_deductible_pct_and_ca_adjustment_on_non_deductible_targets(account: str, target: str) -> None:
+    with pytest.raises(TaxError, match=rf"accounts\.{account}\.deductible_pct"):
+        parse_tax_config(_valid_toml(account_overrides={account: f'form1065 = "{target}"\ndeductible_pct = 50'}))
+
+    with pytest.raises(TaxError, match=rf"accounts\.{account}\.ca_adjustment"):
+        parse_tax_config(_valid_toml(account_overrides={account: f'form1065 = "{target}"\nca_adjustment = "disallow"'}))
+
+
 def test_validate_against_chart_completeness_and_root_types() -> None:
     chart = load_chart(EXAMPLE_BOOKS.chart_path)
 

@@ -58,6 +58,20 @@ _BS_ONLY_TARGETS: frozenset[str] = frozenset({
 VALID_FORM1065_TARGETS: frozenset[str] = _PL_ONLY_TARGETS | _BS_ONLY_TARGETS | frozenset({"excluded"})
 _PL_TARGETS: frozenset[str] = _PL_ONLY_TARGETS | frozenset({"excluded"})
 _BS_TARGETS: frozenset[str] = _BS_ONLY_TARGETS | frozenset({"excluded"})
+DEDUCTIBLE_TARGETS: frozenset[str] = frozenset({
+    "income.2",
+    "deductions.9",
+    "deductions.11",
+    "deductions.12",
+    "deductions.13",
+    "deductions.14",
+    "deductions.15",
+    "deductions.16",
+    "deductions.18",
+    "deductions.19",
+    "deductions.20",
+    "schedule_k.13",
+})
 
 VALID_REVIEW_TAGS: frozenset[str] = frozenset({
     "member_loan",
@@ -474,6 +488,11 @@ def _parse_one_account(number: str, raw: Any, problems: list[str]) -> AccountTax
     label = _parse_other_deduction_label(raw, form1065, prefix, problems)
     deductible_pct = _parse_deductible_pct(raw, prefix, problems)
     ca_adjustment = _parse_ca_adjustment(raw, prefix, problems)
+    if form1065 in VALID_FORM1065_TARGETS and form1065 not in DEDUCTIBLE_TARGETS:
+        if deductible_pct != 100:
+            problems.append(f"{prefix}.deductible_pct: only allowed on deduction/COGS targets, not {form1065!r}")
+        if ca_adjustment != "none":
+            problems.append(f"{prefix}.ca_adjustment: only allowed on deduction/COGS targets, not {form1065!r}")
     review_tags = _parse_account_review_tags(raw, prefix, problems)
     note = _non_empty_str(raw["note"], f"{prefix}.note", problems) if "note" in raw else None
 
