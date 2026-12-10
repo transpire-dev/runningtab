@@ -9,8 +9,11 @@ confirm all of it before a key is stored.
 from __future__ import annotations
 
 import dataclasses
+import time
+from collections.abc import Callable
 from typing import Any, Protocol
 
+import httpx2
 from icedcoffee_sync.frappe.access import (
     ApiKeyPair,
     PermissionGrant,
@@ -27,6 +30,7 @@ from icedcoffee_sync.frappe.access import (
     revoke_grants_except,
 )
 from icedcoffee_sync.frappe.client import SiteConfig
+from icedcoffee_sync.frappe.errors import FrappeError
 
 from runningtab.forecast.names import CASH_FORECAST
 
@@ -309,6 +313,28 @@ def _ensure_report_role(client: _ProvisionClient, report_name: str, role: str) -
     )
 
 
+_PROVISION_RETRIES = 3
+_PROVISION_RETRY_DELAY = 1.5
+
+
+def _is_transient_provision_error(exc: Exception) -> bool:
+    if isinstance(exc, httpx2.RemoteProtocolError):
+        return True
+    return isinstance(exc, FrappeError) and "OperationalError" in str(exc)
+
+
+def _retry_idempotent[T](fn: Callable[[], T]) -> T:
+    """Retry an idempotent provisioning step on transient Frappe Cloud errors."""
+    for attempt in range(1, _PROVISION_RETRIES + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            if attempt == _PROVISION_RETRIES or not _is_transient_provision_error(exc):
+                raise
+            time.sleep(_PROVISION_RETRY_DELAY * attempt)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 def provision(client: _ProvisionClient, policy: Policy) -> ProvisionReport:
     """Create or repair `policy`'s role and user to exactly what it describes, and mint a fresh key.
 
@@ -323,20 +349,22 @@ def provision(client: _ProvisionClient, policy: Policy) -> ProvisionReport:
     """
     try:
         step = f"reconciling the role {policy.role!r}"
-        role: RoleChange = ensure_role(client, policy.role)
+        role: RoleChange = _retry_idempotent(lambda: ensure_role(client, policy.role))
         sent: dict[str, list[tuple[str, str]]] = {}
         for g in policy.grants:
             label = _grant_label(g.doctype, g.permlevel)
             step = f"granting {label} to {policy.role!r}"
-            sent[label] = grant(client, policy.role, g)
+            sent[label] = _retry_idempotent(lambda g=g: grant(client, policy.role, g))
         step = f"revoking grants {policy.role!r} should not hold"
         keep = frozenset((g.doctype, g.permlevel) for g in policy.grants)
-        revoked = revoke_grants_except(client, policy.role, keep=keep)
+        revoked = _retry_idempotent(lambda: revoke_grants_except(client, policy.role, keep=keep))
         for report_name in policy.reports:
             step = f"granting report {report_name!r} to {policy.role!r}"
-            _ensure_report_role(client, report_name, policy.role)
+            _retry_idempotent(lambda report_name=report_name: _ensure_report_role(client, report_name, policy.role))
         step = f"reconciling the user {policy.user!r}"
-        user = ensure_user(client, policy.user, first_name=policy.first_name, roles=frozenset({policy.role}))
+        user = _retry_idempotent(
+            lambda: ensure_user(client, policy.user, first_name=policy.first_name, roles=frozenset({policy.role}))
+        )
     except Exception as exc:
         raise ProvisionStepFailedError(step, exc) from exc
     try:

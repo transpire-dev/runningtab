@@ -252,6 +252,31 @@ def test_provision_names_the_report_step_when_it_fails() -> None:
     assert _GENERATE_KEYS not in client.calls
 
 
+def test_provision_retries_transient_errors_on_idempotent_steps(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx2
+    from icedcoffee_sync.frappe.errors import FrappeError
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(access_module.time, "sleep", sleeps.append)
+
+    attempts = {"report": 0}
+
+    class _FlakyReportClient(_FakeClient):
+        def get(self, doctype: str, name: str) -> Any:
+            if doctype == "Report":
+                attempts["report"] += 1
+                if attempts["report"] == 1:
+                    raise httpx2.RemoteProtocolError("Server disconnected without sending a response.")
+                if attempts["report"] == 2:
+                    raise FrappeError('{"errors":[{"type":"OperationalError"}]}')
+            return super().get(doctype, name)
+
+    report = provision(_FlakyReportClient(), READER)
+    assert attempts["report"] == 3
+    assert sleeps == [1.5, 3.0]
+    assert report.keys.api_key == "newkey"
+
+
 def test_the_reader_is_proven_unable_to_write_every_new_doctype():
     for doctype in ("Fiscal Year", "Customer", "Payment Entry", "Sales Invoice"):
         assert READER_PROHIBITED[doctype] == MUTATING_PTYPES
