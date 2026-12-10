@@ -54,6 +54,7 @@ from runningtab.access import (
 )
 from runningtab.books import Books, BooksError, resolve_books
 from runningtab.chart import (
+    ChartEntry,
     ChartError,
     load_chart,
     load_chart_document,
@@ -131,7 +132,7 @@ from runningtab.mercury.state import (
 )
 from runningtab.mercury.vouchers import JOURNAL_ENTRY, Chart
 from runningtab.period import PeriodError
-from runningtab.period.balances import trial_balance
+from runningtab.period.balances import TrialBalance, trial_balance
 from runningtab.period.bank import read_ledgers as read_mercury_ledgers
 from runningtab.period.close import Built, CloseSteps, Held, HeldForReview, close_quarter, reclose_steps, reopen_step
 from runningtab.period.crosscheck import bind_crosscheck
@@ -150,7 +151,7 @@ from runningtab.period.manifest import ManifestFacts, render_manifest
 from runningtab.period.open_items import open_items
 from runningtab.period.package import Package, PackageInputs, build_package, sha256sums, write_package
 from runningtab.period.qbo_map import load_qbo_map
-from runningtab.period.quarter import FiscalYear, Quarter, fiscal_year_for
+from runningtab.period.quarter import FiscalYear, Quarter, TaxYear, fiscal_year_for
 from runningtab.period.readiness import Blocker, read_blockers
 from runningtab.period.record import (
     GcsRecord,
@@ -176,6 +177,11 @@ from runningtab.site import (
     store_books_credential,
 )
 from runningtab.suppliers import SupplierPlan, apply_suppliers, plan_suppliers, read_suppliers
+from runningtab.tax import TaxError
+from runningtab.tax.check import TaxCheckReport, run_tax_check
+from runningtab.tax.compute import compute_tax_return
+from runningtab.tax.config import TaxConfig, load_tax_config, validate_tax_config
+from runningtab.tax.package import build_tax_package, render_tax_manifest, write_tax_package
 from runningtab.vendors import Unlisted, Vendors, VendorsError, load_vendors, unlisted
 
 app = typer.Typer(help="Keep a company's books in ERPNext.", no_args_is_help=True)
@@ -3002,3 +3008,234 @@ def _print_unconfirmed(done: list[EntryWrite]) -> None:
     for write in done:
         typer.echo(f"  {write.verdict.journal_entry}")
         _print_rows_before(write)
+
+
+# --- tax ------------------------------------------------------------------
+
+tax_app = typer.Typer(
+    help="Annual partnership tax readiness checks and schedule worksheets (Form 1065 & CA Form 568).",
+    no_args_is_help=True,
+)
+app.add_typer(tax_app, name="tax")
+
+_TAX_REFUSALS: tuple[type[Exception], ...] = (
+    TaxError,
+    PeriodError,
+    ChartError,
+    SiteCredentialError,
+    FrappeError,
+    coa.NoSoleCompanyError,
+    LookupError,
+    httpx2.HTTPError,
+    OSError,
+)
+
+
+def _parse_tax_year(year: int, as_of: str | None) -> TaxYear:
+    parsed_as_of: dt.date | None = None
+    if as_of is not None:
+        try:
+            parsed_as_of = dt.date.fromisoformat(as_of)
+        except ValueError as exc:
+            raise typer.BadParameter(f"{as_of!r} is not a YYYY-MM-DD date", param_hint="--as-of") from exc
+    try:
+        return TaxYear.parse(year, parsed_as_of)
+    except PeriodError as exc:
+        hint = "--as-of" if parsed_as_of is not None else "--year"
+        raise typer.BadParameter(str(exc), param_hint=hint) from exc
+
+
+def _print_tax_report(report: TaxCheckReport) -> None:
+    year = report.tax_year
+    typer.echo(
+        f"tax check {year.year} ({year.start.isoformat()}..{year.end.isoformat()}): "
+        f"{len(report.blockers)} blocker(s), {len(report.reviews)} review item(s)"
+    )
+    if report.blockers:
+        typer.echo("blockers:")
+        for finding in report.blockers:
+            typer.echo(f"  [{finding.kind}] {finding.detail}")
+    if report.reviews:
+        typer.echo("review items:")
+        for finding in report.reviews:
+            typer.echo(f"  [{finding.kind}] {finding.detail}")
+
+
+@dataclasses.dataclass(frozen=True)
+class _TaxLiveState:
+    site_url: str
+    company: str
+    tb: TrialBalance
+    report: TaxCheckReport
+
+
+def _read_tax_live(
+    books: Books,
+    target: Target,
+    company: str | None,
+    tax_year: TaxYear,
+    config: TaxConfig,
+    chart_entries: list[ChartEntry],
+    today: dt.date,
+) -> _TaxLiveState:
+    chart = [entry.account for entry in chart_entries]
+    reader_config = site_config(books.site, target, readonly=True)
+    typer.echo(f"site: {reader_config.url}")
+    with Client(reader_config) as client:
+        resolved = company or coa.sole_company(client)
+        abbr = company_abbr(client, resolved)
+        fiscal_years = read_fiscal_years(client, resolved)
+        fiscal_year = fiscal_year_for(tax_year, fiscal_years)
+        rows = read_gl(client, resolved, tax_year.end)
+        index = index_accounts(chart, abbr)
+        tb = trial_balance(rows, index, tax_year, fiscal_year)
+        report = run_tax_check(
+            tb=tb,
+            config=config,
+            chart_entries=chart_entries,
+            rows=rows,
+            index=index,
+            client=client,
+            company=resolved,
+            fiscal_year=fiscal_year,
+            tax_year=tax_year,
+            today=today,
+        )
+    return _TaxLiveState(site_url=reader_config.url, company=resolved, tb=tb, report=report)
+
+
+def _load_validated_tax_config(books: Books) -> tuple[TaxConfig, list[ChartEntry]]:
+    chart_entries = load_chart_entries(books.chart_path)
+    config = load_tax_config(books.tax_path)
+    validate_tax_config(config, [entry.account for entry in chart_entries])
+    return config, chart_entries
+
+
+@tax_app.command("check")
+def tax_check(
+    ctx: typer.Context,
+    year: Annotated[int, typer.Option("--year", help="Calendar tax year to check (e.g. 2026).")],
+    target: Annotated[
+        Target | None,
+        typer.Option("--target", help="Which site to read from. Required unless --offline is set."),
+    ] = None,
+    as_of: Annotated[
+        str | None,
+        typer.Option("--as-of", help="End date for a year-to-date check, as YYYY-MM-DD."),
+    ] = None,
+    offline: Annotated[
+        bool,
+        typer.Option("--offline", help="Validate tax.toml against chart.coa without contacting ERPNext."),
+    ] = False,
+    company: CompanyOption = None,
+) -> None:
+    """Validate tax.toml and audit live ERPNext readiness for an annual partnership return.
+
+    With `--offline`, checks `tax.toml` against `chart.coa` locally and never
+    contacts ERPNext. Without `--offline`, reads the ledger as the reader,
+    reports hard blockers and self-filer review items, and exits 1 when any
+    blocker is present.
+    """
+    tax_year = _parse_tax_year(year, as_of)
+    books = _books(ctx)
+    if not offline and target is None:
+        raise typer.BadParameter(
+            "pass --target books|test, or pass --offline to validate tax.toml locally",
+            param_hint="--target",
+        )
+    try:
+        config, chart_entries = _load_validated_tax_config(books)
+        if offline or target is None:
+            typer.echo(
+                f"tax.toml valid against chart.coa "
+                f"({len(config.accounts)} accounts mapped, {len(config.members)} members)"
+            )
+            return
+        state = _read_tax_live(books, target, company, tax_year, config, chart_entries, _today())
+    except _TAX_REFUSALS as exc:
+        typer.echo(f"refused: {exc}", err=True)
+        if isinstance(exc, PermissionError_) and target is not None:
+            typer.echo(
+                f"the reader may be missing a grant this command needs; run "
+                f"`runningtab access provision --target {target.value} --profile reader` with RUNNINGTAB_ADMIN_TOKEN set",
+                err=True,
+            )
+        raise typer.Exit(code=1) from exc
+
+    _print_tax_report(state.report)
+    if not state.report.ok:
+        raise typer.Exit(code=1)
+
+
+@tax_app.command("export")
+def tax_export(
+    ctx: typer.Context,
+    target: TargetOption,
+    year: Annotated[int, typer.Option("--year", help="Calendar tax year to export (e.g. 2026).")],
+    as_of: Annotated[
+        str | None,
+        typer.Option("--as-of", help="End date for a year-to-date draft export, as YYYY-MM-DD."),
+    ] = None,
+    output: Annotated[
+        pathlib.Path | None,
+        typer.Option("--output", help="Directory to create; defaults to ./<year>-TAX or ./<year>-TAX-DRAFT."),
+    ] = None,
+    allow_draft: Annotated[
+        bool,
+        typer.Option("--allow-draft", help="Write a DRAFT package even when readiness blockers exist."),
+    ] = False,
+    company: CompanyOption = None,
+) -> None:
+    """Export checksummed Form 1065, California Form 568, and Schedule K-1 worksheets.
+
+    Reads only, as the reader; writes a new local directory and nothing else.
+    Before year-end or with `--as-of`, exports `<year>-TAX-DRAFT/` automatically.
+    When readiness blockers exist, refuses and writes nothing unless
+    `--allow-draft` is passed.
+    """
+    tax_year = _parse_tax_year(year, as_of)
+    books = _books(ctx)
+    today = _today()
+    try:
+        config, chart_entries = _load_validated_tax_config(books)
+        state = _read_tax_live(books, target, company, tax_year, config, chart_entries, today)
+    except _TAX_REFUSALS as exc:
+        typer.echo(f"refused: {exc}", err=True)
+        if isinstance(exc, PermissionError_):
+            typer.echo(
+                f"the reader may be missing a grant this command needs; run "
+                f"`runningtab access provision --target {target.value} --profile reader` with RUNNINGTAB_ADMIN_TOKEN set",
+                err=True,
+            )
+        raise typer.Exit(code=1) from exc
+
+    _print_tax_report(state.report)
+    if not state.report.ok and not allow_draft:
+        typer.echo(
+            f"refused: tax readiness check found {len(state.report.blockers)} blocker(s); "
+            "resolve them or pass --allow-draft to export a draft package",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    is_draft = (not tax_year.has_ended(today)) or tax_year.is_partial or (not state.report.ok)
+    directory = output or pathlib.Path(f"{year}-TAX-DRAFT" if is_draft else f"{year}-TAX")
+    try:
+        tax_return = compute_tax_return(state.tb, config, tax_year, allow_draft=allow_draft)
+        package = build_tax_package(state.tb, tax_return, state.report, config, is_draft=is_draft)
+        manifest = render_tax_manifest(
+            tax_return=tax_return,
+            report=state.report,
+            config=config,
+            company=state.company,
+            site_url=state.site_url,
+            generated_at=dt.datetime.now(dt.UTC),
+            is_draft=is_draft,
+        )
+        write_tax_package(directory, package, manifest)
+    except _TAX_REFUSALS as exc:
+        typer.echo(f"refused: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    label = "draft " if is_draft else ""
+    typer.echo(f"wrote {label}tax package {directory}/ ({len(package.files)} files)")

@@ -148,7 +148,12 @@ def test_invalid_toml_is_a_books_error(tmp_path) -> None:
 
 def _commands() -> list[list[str]]:
     """Every runningtab command, as the words that invoke it, with each required option filled in."""
-    required = {"target": ["--target", "test"], "env": ["--env", "sandbox"], "quarter": ["--quarter", "2026Q3"]}
+    required = {
+        "target": ["--target", "test"],
+        "env": ["--env", "sandbox"],
+        "quarter": ["--quarter", "2026Q3"],
+        "year": ["--year", "2026"],
+    }
 
     def walk(command: Any, words: list[str]) -> list[list[str]]:
         subcommands = getattr(command, "commands", None)
