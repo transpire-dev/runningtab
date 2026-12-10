@@ -234,7 +234,7 @@ def render_form_1065_worksheet(tax_return: TaxReturn, config: TaxConfig, *, is_d
             "**BBA Centralized Partnership Audit Regime (Schedule B-2 / Partnership Representative):** "
             "complete **Schedule B-2** to elect out of the BBA audit regime under IRC §6221(b) if all partners are "
             "eligible, or designate the Partnership Representative (name, address, phone, TIN: `[enter on form]`) "
-            "per Operating Agreement Section 6.3."
+            "per the Operating Agreement."
         ),
         (
             "**Enter PII directly on the IRS forms / tax software:** enter entity EIN, mailing address, "
@@ -344,7 +344,13 @@ def render_ca_568_worksheet(tax_return: TaxReturn, config: TaxConfig, *, is_draf
         fee_note,
     ])
 
-    disallowed_accounts = sorted({acct for line in ca_k if line.ca_adjustment != _ZERO for acct in line.accounts})
+    disallowed_accounts = sorted({
+        acct
+        for line in ca_k
+        if line.ca_adjustment != _ZERO
+        for acct in line.accounts
+        if (mapping := config.accounts.get(acct)) is not None and mapping.ca_adjustment == "disallow"
+    })
     disallowed_note = (
         f"California disallowances applied for GL account(s): {', '.join(disallowed_accounts)}."
         if disallowed_accounts
