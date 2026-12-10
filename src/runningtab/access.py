@@ -15,6 +15,7 @@ from typing import Any, Protocol
 
 import httpx2
 from icedcoffee_sync.frappe.access import (
+    PTYPES,
     ApiKeyPair,
     PermissionGrant,
     RoleChange,
@@ -335,6 +336,33 @@ def _retry_idempotent[T](fn: Callable[[], T]) -> T:
     raise AssertionError("unreachable")  # pragma: no cover
 
 
+_PERMISSION_MANAGER = "frappe.core.page.permission_manager.permission_manager"
+_MANAGED_PTYPES: frozenset[str] = PTYPES | frozenset({"if_owner", "select"})
+
+
+def _existing_permission_rows(client: _ProvisionClient, role: str) -> dict[tuple[str, int], dict[str, Any]]:
+    """Index existing permission rows for `role` by `(doctype, permlevel)`, omitting duplicates."""
+    rows = client.call(f"{_PERMISSION_MANAGER}.get_permissions", {"role": role}) or []
+    by_key: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for row in rows:
+        if isinstance(row, dict) and "parent" in row and "permlevel" in row:
+            by_key.setdefault((row["parent"], row["permlevel"]), []).append(row)
+    return {key: group[0] for key, group in by_key.items() if len(group) == 1}
+
+
+def _grant_already_matches(row: dict[str, Any] | None, permission_grant: PermissionGrant) -> bool:
+    """True when `row` already carries the exact 0/1 values for every managed flag."""
+    if row is None:
+        return False
+    for ptype in _MANAGED_PTYPES:
+        if ptype not in row:
+            return False
+        expected = 1 if ptype in permission_grant.ptypes else 0
+        if int(bool(row[ptype])) != expected:
+            return False
+    return True
+
+
 def provision(client: _ProvisionClient, policy: Policy) -> ProvisionReport:
     """Create or repair `policy`'s role and user to exactly what it describes, and mint a fresh key.
 
@@ -350,9 +378,14 @@ def provision(client: _ProvisionClient, policy: Policy) -> ProvisionReport:
     try:
         step = f"reconciling the role {policy.role!r}"
         role: RoleChange = _retry_idempotent(lambda: ensure_role(client, policy.role))
+        step = f"reading existing grants for {policy.role!r}"
+        existing = _retry_idempotent(lambda: _existing_permission_rows(client, policy.role))
         sent: dict[str, list[tuple[str, str]]] = {}
         for g in policy.grants:
             label = _grant_label(g.doctype, g.permlevel)
+            if _grant_already_matches(existing.get((g.doctype, g.permlevel)), g):
+                sent[label] = []
+                continue
             step = f"granting {label} to {policy.role!r}"
             sent[label] = _retry_idempotent(lambda g=g: grant(client, policy.role, g))
         step = f"revoking grants {policy.role!r} should not hold"

@@ -689,7 +689,10 @@ def _report_provision_result(report: ProvisionReport) -> None:
     if report.role_disabled_repaired:
         typer.echo("  role re-enabled")
     for doctype, sent in report.grants.items():
-        typer.echo(f"  {doctype}: " + ", ".join(f"{ptype}={value}" for ptype, value in sent))
+        if sent:
+            typer.echo(f"  {doctype}: " + ", ".join(f"{ptype}={value}" for ptype, value in sent))
+        else:
+            typer.echo(f"  {doctype}: unchanged")
     if report.revoked:
         typer.echo(f"grants revoked: {', '.join(sorted(report.revoked))}")
     typer.echo(f"user created: {report.user.created}")

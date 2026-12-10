@@ -137,6 +137,8 @@ def test_provision_names_the_revoke_step_when_it_fails() -> None:
     class _BrokenRevokeClient(_FakeClient):
         def call(self, dotted_path: str, params: dict[str, Any] | None = None) -> Any:
             if dotted_path == f"{_PERMISSION_MANAGER}.get_permissions":
+                return [{"parent": "Stray DocType", "permlevel": 0}]
+            if dotted_path == f"{_PERMISSION_MANAGER}.remove":
                 raise RuntimeError("transport error")
             return super().call(dotted_path, params)
 
@@ -275,6 +277,40 @@ def test_provision_retries_transient_errors_on_idempotent_steps(monkeypatch: pyt
     assert attempts["report"] == 3
     assert sleeps == [1.5, 3.0]
     assert report.keys.api_key == "newkey"
+
+
+def test_provision_skips_grants_that_already_match() -> None:
+    from icedcoffee_sync.frappe.access import PTYPES
+
+    all_flags = PTYPES | frozenset({"if_owner", "select"})
+    existing_rows = [
+        {
+            "parent": g.doctype,
+            "permlevel": g.permlevel,
+            **{ptype: (1 if ptype in g.ptypes else 0) for ptype in all_flags},
+        }
+        for g in READER.grants
+    ]
+    # Make only GL Entry drift (missing `report`)
+    for row in existing_rows:
+        if row["parent"] == "GL Entry":
+            row["report"] = 0
+
+    updated_doctypes: set[str] = set()
+
+    class _DiffClient(_FakeClient):
+        def call(self, dotted_path: str, params: dict[str, Any] | None = None) -> Any:
+            if dotted_path == f"{_PERMISSION_MANAGER}.get_permissions":
+                return existing_rows
+            if dotted_path == f"{_PERMISSION_MANAGER}.update" and params:
+                updated_doctypes.add(params["doctype"])
+            return super().call(dotted_path, params)
+
+    report = provision(_DiffClient(), READER)
+    assert updated_doctypes == {"GL Entry"}
+    assert report.grants["GL Entry"] != []
+    assert report.grants["Account"] == []
+    assert report.grants["Company (permlevel 1)"] == []
 
 
 def test_the_reader_is_proven_unable_to_write_every_new_doctype():
