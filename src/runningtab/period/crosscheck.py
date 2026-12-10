@@ -27,7 +27,7 @@ from runningtab.period.csvfmt import money
 from runningtab.period.ledger import AccountIndex
 from runningtab.period.open_items import Kind, OpenItem
 from runningtab.period.package import Package
-from runningtab.period.quarter import FiscalYear, Quarter
+from runningtab.period.quarter import FiscalYear, PeriodSpan, Quarter
 
 TRIAL_BALANCE_REPORT = "Trial Balance"
 # The Trial Balance report's own grand-total row names itself this, quoted by
@@ -45,7 +45,7 @@ class _Caller(Protocol):
 
 
 def read_trial_balance_report(
-    client: _Caller, company: str, fiscal_year: FiscalYear, quarter: Quarter
+    client: _Caller, company: str, fiscal_year: FiscalYear, quarter: PeriodSpan
 ) -> list[dict[str, Any]]:
     """ERPNext's own Trial Balance report for `quarter`, one row per account (postable or group) with activity, plus the report's own grand-total row.
 

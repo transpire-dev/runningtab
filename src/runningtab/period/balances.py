@@ -20,7 +20,7 @@ from icedcoffee_sync.apply.model import DesiredAccount
 from runningtab.period import PeriodError
 from runningtab.period.csvfmt import money, render_csv
 from runningtab.period.ledger import AccountIndex, GLRow, require_known_accounts
-from runningtab.period.quarter import FiscalYear, Quarter
+from runningtab.period.quarter import FiscalYear, PeriodSpan
 
 PRIOR_YEAR_LABEL = "Prior-year earnings, unclosed"
 CURRENT_YEAR_LABEL = "Current-year earnings"
@@ -47,7 +47,7 @@ class AccountBalance:
 
 @dataclasses.dataclass(frozen=True)
 class TrialBalance:
-    quarter: Quarter
+    quarter: PeriodSpan
     fiscal_year: FiscalYear
     lines: tuple[AccountBalance, ...]
     prior_year_unclosed: Decimal
@@ -65,7 +65,7 @@ class TrialBalance:
         return self._line(number).opening
 
 
-def _refuse_out_of_scope(rows: Sequence[GLRow], index: AccountIndex, quarter: Quarter, fy: FiscalYear) -> None:
+def _refuse_out_of_scope(rows: Sequence[GLRow], index: AccountIndex, quarter: PeriodSpan, fy: FiscalYear) -> None:
     """Refuse rows this trial balance cannot place without double-counting or reading past the quarter."""
     pcv = sorted({r.voucher_no for r in rows if r.voucher_type == "Period Closing Voucher"})
     if pcv:
@@ -112,7 +112,7 @@ def _refuse_out_of_scope(rows: Sequence[GLRow], index: AccountIndex, quarter: Qu
 
 
 def trial_balance(
-    rows: Sequence[GLRow], index: AccountIndex, quarter: Quarter, fiscal_year: FiscalYear
+    rows: Sequence[GLRow], index: AccountIndex, quarter: PeriodSpan, fiscal_year: FiscalYear
 ) -> TrialBalance:
     require_known_accounts(rows, index)
     _refuse_out_of_scope(rows, index, quarter, fiscal_year)
@@ -246,7 +246,7 @@ def chart_of_accounts_csv(chart: Sequence[DesiredAccount]) -> bytes:
     return render_csv(header, rows)
 
 
-def general_ledger_csv(rows: Sequence[GLRow], index: AccountIndex, quarter: Quarter) -> bytes:
+def general_ledger_csv(rows: Sequence[GLRow], index: AccountIndex, quarter: PeriodSpan) -> bytes:
     """Every GL Entry dated in the quarter, in ledger read order."""
     header = [
         "posting_date",
