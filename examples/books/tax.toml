@@ -1,0 +1,266 @@
+# Example tax schedule configuration for `examples/books/chart.coa`.
+#
+# Maps every postable account in chart.coa to a Form 1065 / Schedule L /
+# Schedule K / capital line, and declares the LLC's members and filing states.
+# Sensitive identifiers (EIN, member SSNs/TINs, mailing addresses) are never
+# stored here; exported worksheets leave `[enter on form]` placeholders.
+
+[entity]
+structure = "partnership"
+method = "accrual"
+states = ["CA"]
+active_business = true
+business_start_date = "2026-01-01"
+state_of_formation = "DE"
+
+[[member]]
+id = "member-1"
+name = "Alice Example"
+capital_account = "3110"
+distribution_account = "3210"
+profit_share = "1/3"
+loss_share = "1/3"
+capital_share = "1/3"
+resident_state = "CA"
+
+[[member]]
+id = "member-2"
+name = "Bob Example"
+capital_account = "3120"
+distribution_account = "3220"
+profit_share = "1/3"
+loss_share = "1/3"
+capital_share = "1/3"
+resident_state = "CA"
+
+[[member]]
+id = "member-3"
+name = "Carol Example"
+capital_account = "3130"
+distribution_account = "3230"
+profit_share = "1/3"
+loss_share = "1/3"
+capital_share = "1/3"
+resident_state = "CA"
+
+# --- Assets (Schedule L) ---
+
+[accounts."1111"]
+form1065 = "schedule_l.1"
+
+[accounts."1112"]
+form1065 = "schedule_l.1"
+
+[accounts."1121"]
+form1065 = "schedule_l.1"
+
+[accounts."1131"]
+form1065 = "schedule_l.2a"
+
+[accounts."1141"]
+form1065 = "schedule_l.6"
+
+[accounts."1143"]
+form1065 = "schedule_l.6"
+
+[accounts."1144"]
+form1065 = "schedule_l.6"
+
+[accounts."1210"]
+form1065 = "schedule_l.9a"
+
+[accounts."1220"]
+form1065 = "schedule_l.9a"
+
+[accounts."1230"]
+form1065 = "schedule_l.9b"
+
+[accounts."1310"]
+form1065 = "excluded"
+
+# --- Liabilities (Schedule L) ---
+
+[accounts."2111"]
+form1065 = "schedule_l.15"
+
+[accounts."2121"]
+form1065 = "schedule_l.17"
+
+[accounts."2131"]
+form1065 = "schedule_l.17"
+
+[accounts."2132"]
+form1065 = "schedule_l.17"
+
+[accounts."2141"]
+form1065 = "schedule_l.17"
+
+[accounts."2142"]
+form1065 = "schedule_l.17"
+
+[accounts."2151"]
+form1065 = "schedule_l.17"
+
+[accounts."2152"]
+form1065 = "schedule_l.17"
+
+[accounts."2210"]
+form1065 = "schedule_l.20"
+
+[accounts."2220"]
+form1065 = "schedule_l.20"
+review_tags = ["member_loan"]
+
+# --- Equity (Partners' Capital Accounts) ---
+
+[accounts."3110"]
+form1065 = "capital.contribution"
+
+[accounts."3120"]
+form1065 = "capital.contribution"
+
+[accounts."3130"]
+form1065 = "capital.contribution"
+
+[accounts."3210"]
+form1065 = "capital.distribution"
+
+[accounts."3220"]
+form1065 = "capital.distribution"
+
+[accounts."3230"]
+form1065 = "capital.distribution"
+
+[accounts."3310"]
+form1065 = "excluded"
+
+[accounts."3320"]
+form1065 = "capital.retained_earnings"
+
+# --- Income ---
+
+[accounts."4110"]
+form1065 = "income.1a"
+
+[accounts."4120"]
+form1065 = "income.1a"
+
+[accounts."4130"]
+form1065 = "income.1a"
+
+[accounts."4140"]
+form1065 = "income.1a"
+
+[accounts."4210"]
+form1065 = "schedule_k.5"
+
+[accounts."4220"]
+form1065 = "income.7"
+
+# --- Cost of Revenue & Operating Expenses ---
+
+[accounts."5110"]
+form1065 = "deductions.20"
+other_deduction_label = "Production hosting"
+
+[accounts."5120"]
+form1065 = "deductions.20"
+other_deduction_label = "Subcontractors"
+review_tags = ["contractors"]
+
+[accounts."5130"]
+form1065 = "deductions.20"
+other_deduction_label = "Messaging & delivery APIs"
+
+[accounts."5140"]
+form1065 = "income.2"
+
+[accounts."5150"]
+form1065 = "deductions.20"
+other_deduction_label = "Development & staging hosting"
+review_tags = ["domestic_rd"]
+
+[accounts."5201"]
+form1065 = "deductions.20"
+other_deduction_label = "Marketing & events"
+
+[accounts."5202"]
+form1065 = "deductions.20"
+other_deduction_label = "Bank & payment processing fees"
+
+[accounts."5203"]
+form1065 = "deductions.16"
+
+[accounts."5204"]
+form1065 = "deductions.20"
+other_deduction_label = "Office software"
+
+[accounts."5205"]
+form1065 = "deductions.20"
+other_deduction_label = "Insurance"
+
+[accounts."5206"]
+form1065 = "deductions.20"
+other_deduction_label = "Legal & accounting"
+review_tags = ["org_startup_costs"]
+
+[accounts."5207"]
+form1065 = "deductions.20"
+other_deduction_label = "Meals (50% deductible)"
+deductible_pct = 50
+note = "IRC §274(n) 50% limit on business meals."
+
+[accounts."5208"]
+form1065 = "deductions.20"
+other_deduction_label = "Small equipment under $2,500"
+
+[accounts."5209"]
+form1065 = "deductions.13"
+
+[accounts."5210"]
+form1065 = "deductions.9"
+
+[accounts."5211"]
+form1065 = "deductions.14"
+
+[accounts."5212"]
+form1065 = "deductions.14"
+ca_adjustment = "disallow"
+note = "CA $800 LLC tax and state income/franchise taxes are deductible federally but disallowed on CA Form 568."
+
+[accounts."5215"]
+form1065 = "deductions.20"
+other_deduction_label = "Phone & internet"
+
+[accounts."5216"]
+form1065 = "deductions.20"
+other_deduction_label = "Travel, training & conferences"
+
+[accounts."5217"]
+form1065 = "deductions.20"
+other_deduction_label = "Round off"
+
+[accounts."5218"]
+form1065 = "deductions.20"
+other_deduction_label = "Foreign exchange gain / loss"
+
+[accounts."5219"]
+form1065 = "deductions.20"
+other_deduction_label = "Engineering & R&D tools"
+review_tags = ["domestic_rd"]
+
+[accounts."5220"]
+form1065 = "deductions.12"
+
+[accounts."5221"]
+form1065 = "schedule_k.10"
+
+[accounts."5222"]
+form1065 = "deductions.20"
+other_deduction_label = "Vehicle expenses"
+
+[accounts."5223"]
+form1065 = "deductions.15"
+
+[accounts."5299"]
+form1065 = "excluded"

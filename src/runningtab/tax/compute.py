@@ -183,7 +183,9 @@ class _PlAccountAmounts:
     ca_disallowed: Decimal
 
 
-def _check_preconditions(tb: TrialBalance, config: TaxConfig, lines_by_num: Mapping[str, AccountBalance]) -> None:
+def _check_preconditions(
+    tb: TrialBalance, config: TaxConfig, lines_by_num: Mapping[str, AccountBalance], *, allow_draft: bool = False
+) -> None:
     if not config.entity.active_business:
         raise TaxError("entity.active_business is false: pre-opening IRC §195 capitalization is not supported in v1")
 
@@ -195,6 +197,14 @@ def _check_preconditions(tb: TrialBalance, config: TaxConfig, lines_by_num: Mapp
     for num, line in sorted(lines_by_num.items()):
         mapping = config.accounts[num]
         if mapping.form1065 != "excluded":
+            continue
+        # In draft mode, cleared excluded accounts ($0 closing) and open
+        # excluded Expense suspense (e.g. 5299) are permitted; open
+        # excluded Expense balances flow into Schedule K line 18c
+        # (nondeductible) so every schedule still reconciles without
+        # overstating deductions. Open excluded BS/Income accounts still
+        # cannot be placed on Schedule L or income lines.
+        if allow_draft and (line.closing == 0 or line.account.root_type == "Expense"):
             continue
         if line.closing != 0 or line.period_debit != 0 or line.period_credit != 0:
             excluded_problems.append(
@@ -208,7 +218,9 @@ def _check_preconditions(tb: TrialBalance, config: TaxConfig, lines_by_num: Mapp
         )
 
 
-def _compute_pl_accounts(tb: TrialBalance, config: TaxConfig) -> tuple[Decimal, list[_PlAccountAmounts]]:
+def _compute_pl_accounts(
+    tb: TrialBalance, config: TaxConfig, *, allow_draft: bool = False
+) -> tuple[Decimal, list[_PlAccountAmounts]]:
     income_total = sum((_cents(-line.closing) for line in tb.lines if line.account.root_type == "Income"), _ZERO)
     expense_total = sum((_cents(line.closing) for line in tb.lines if line.account.root_type == "Expense"), _ZERO)
     book_net_income = _cents(income_total - expense_total)
@@ -220,6 +232,18 @@ def _compute_pl_accounts(tb: TrialBalance, config: TaxConfig) -> tuple[Decimal, 
         mapping = config.accounts[line.account.number]
         target = mapping.form1065
         if target == "excluded":
+            natural = _cents(line.closing)
+            if allow_draft and line.account.root_type == "Expense" and natural != _ZERO:
+                pl_items.append(
+                    _PlAccountAmounts(
+                        number=line.account.number,
+                        mapping=mapping,
+                        fed_amount=_ZERO,
+                        fed_nondeductible=natural,
+                        ca_amount=_ZERO,
+                        ca_disallowed=_ZERO,
+                    )
+                )
             continue
         if target in _DEDUCTIBLE_TARGETS:
             natural = _cents(line.closing)
@@ -809,12 +833,14 @@ def _build_one_member_k1(
     )
 
 
-def compute_tax_return(tb: TrialBalance, config: TaxConfig, tax_year: TaxYear) -> TaxReturn:
+def compute_tax_return(
+    tb: TrialBalance, config: TaxConfig, tax_year: TaxYear, *, allow_draft: bool = False
+) -> TaxReturn:
     """Compute reconciled Federal Form 1065, California Form 568, K-1s, and capital rollforwards."""
     lines_by_num = {line.account.number: line for line in tb.lines}
-    _check_preconditions(tb, config, lines_by_num)
+    _check_preconditions(tb, config, lines_by_num, allow_draft=allow_draft)
 
-    book_net_income, pl_items = _compute_pl_accounts(tb, config)
+    book_net_income, pl_items = _compute_pl_accounts(tb, config, allow_draft=allow_draft)
     federal_page1 = _build_page1(pl_items, use_ca=False)
     other_deductions = _build_other_deductions(pl_items)
 

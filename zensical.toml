@@ -27,6 +27,7 @@ nav = [
         { "Set up a site" = "how-to/set-up.md" },
         { "Daily operations" = "how-to/daily.md" },
         { "Close a quarter" = "how-to/close-a-quarter.md" },
+        { "Prepare annual tax schedules" = "how-to/tax-schedules.md" },
     ] },
     { "Reference" = [
         { "The books directory" = "reference/books-directory.md" },

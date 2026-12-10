@@ -441,6 +441,7 @@ resident_state = "CA"
 def test_books_tax_path(tmp_path: pathlib.Path) -> None:
     books_dir = tmp_path / "books"
     shutil.copytree(EXAMPLE_BOOKS_DIR, books_dir)
+    (books_dir / "tax.toml").unlink(missing_ok=True)
     assert not (books_dir / "tax.toml").exists()
     books = load_books(books_dir)
     assert books.tax_path == books_dir.resolve() / "tax.toml"
