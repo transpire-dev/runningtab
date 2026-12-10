@@ -61,6 +61,8 @@ class _FakeClient:
 
     def get(self, doctype: str, name: str) -> Any:
         self.calls.append(f"get {doctype}")
+        if doctype == "Report":
+            return {"name": name, "ref_doctype": "GL Entry", "roles": [{"role": "Accounts User"}]}
         raise DoesNotExistError(f"no {doctype} named {name!r}")
 
     def insert(self, doctype: str, doc: dict[str, Any]) -> Any:
@@ -74,6 +76,8 @@ class _FakeClient:
     def call(self, dotted_path: str, params: dict[str, Any] | None = None) -> Any:
         self.calls.append(dotted_path)
         if dotted_path == f"{_PERMISSION_MANAGER}.get_permissions":
+            return []
+        if dotted_path == "frappe.client.get_list":
             return []
         if dotted_path == _GENERATE_KEYS:
             if self.generate_keys_error is not None:
@@ -180,8 +184,8 @@ def test_provision_reader_grants_only_the_reader_doctypes() -> None:
 
 def test_the_reader_can_read_everything_the_quarterly_export_reads():
     granted = {g.doctype: g.ptypes for g in READER.grants}
+    assert granted["GL Entry"] == frozenset({"read", "report"})
     for doctype in (
-        "GL Entry",
         "Account",
         "Company",
         "Fiscal Year",
@@ -195,6 +199,57 @@ def test_the_reader_can_read_everything_the_quarterly_export_reads():
         "File",
     ):
         assert granted[doctype] == frozenset({"read"}), doctype
+
+
+def test_provision_reader_grants_trial_balance_report_via_custom_role() -> None:
+    inserted: list[tuple[str, dict[str, Any]]] = []
+    updated: list[tuple[str, str, dict[str, Any]]] = []
+
+    class _InsertCustomRoleClient(_FakeClient):
+        def insert(self, doctype: str, doc: dict[str, Any]) -> Any:
+            inserted.append((doctype, doc))
+            return super().insert(doctype, doc)
+
+    provision(_InsertCustomRoleClient(), READER)
+    custom_inserts = [doc for doctype, doc in inserted if doctype == "Custom Role"]
+    assert len(custom_inserts) == 1
+    assert custom_inserts[0]["report"] == "Trial Balance"
+    assert custom_inserts[0]["ref_doctype"] == "GL Entry"
+    assert [r["role"] for r in custom_inserts[0]["roles"]] == ["Accounts User", READER.role]
+
+    class _UpdateCustomRoleClient(_FakeClient):
+        def call(self, dotted_path: str, params: dict[str, Any] | None = None) -> Any:
+            if dotted_path == "frappe.client.get_list":
+                return [{"name": "CR-TB"}]
+            return super().call(dotted_path, params)
+
+        def get(self, doctype: str, name: str) -> Any:
+            if doctype == "Custom Role":
+                return {"name": name, "roles": [{"role": "Accounts User"}]}
+            return super().get(doctype, name)
+
+        def update(self, doctype: str, name: str, doc: dict[str, Any]) -> Any:
+            updated.append((doctype, name, doc))
+            return super().update(doctype, name, doc)
+
+    provision(_UpdateCustomRoleClient(), READER)
+    custom_updates = [(name, doc) for doctype, name, doc in updated if doctype == "Custom Role"]
+    assert custom_updates == [("CR-TB", {"roles": [{"role": "Accounts User"}, {"role": READER.role}]})]
+
+
+def test_provision_names_the_report_step_when_it_fails() -> None:
+    class _BrokenReportClient(_FakeClient):
+        def get(self, doctype: str, name: str) -> Any:
+            if doctype == "Report":
+                raise RuntimeError("report missing")
+            return super().get(doctype, name)
+
+    client = _BrokenReportClient()
+    with pytest.raises(ProvisionStepFailedError, match="report missing") as raised:
+        provision(client, READER)
+
+    assert raised.value.step == f"granting report 'Trial Balance' to {READER.role!r}"
+    assert _GENERATE_KEYS not in client.calls
 
 
 def test_the_reader_is_proven_unable_to_write_every_new_doctype():

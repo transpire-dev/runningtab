@@ -55,7 +55,10 @@ GRANTS: tuple[PermissionGrant, ...] = (
     # granted read at that level too -- read only, so the fence still proves
     # the bot cannot write it.
     PermissionGrant("Company", frozenset({"read"}), permlevel=1),
-    PermissionGrant("GL Entry", frozenset({"read"})),
+    # `report` alongside `read` lets the reader run ERPNext's `Trial Balance`
+    # query report (`READER_REPORTS`) so `runningtab tax check` can cross-check
+    # its computed Trial Balance against ERPNext's own report.
+    PermissionGrant("GL Entry", frozenset({"read", "report"})),
     PermissionGrant("Journal Entry", frozenset({"read", "write", "create"})),
     PermissionGrant("Purchase Invoice", frozenset({"read", "write", "create"})),
     PermissionGrant("Bank Transaction", frozenset({"read", "write", "create", "submit"})),
@@ -97,7 +100,10 @@ READER_GRANTS: tuple[PermissionGrant, ...] = (
     # either grant makes that credential's lock read refuse by name
     # (`runningtab.period.lock.read_visible_lock`).
     PermissionGrant("Company", frozenset({"read"}), permlevel=1),
-    PermissionGrant("GL Entry", frozenset({"read"})),
+    # `report` alongside `read` lets the reader run ERPNext's `Trial Balance`
+    # query report (`READER_REPORTS`) so `runningtab tax check` can cross-check
+    # its computed Trial Balance against ERPNext's own report.
+    PermissionGrant("GL Entry", frozenset({"read", "report"})),
     # Read by `runningtab period export`: the ledger's parties, the fiscal years,
     # and the vouchers whose attachments a private-file download is checked
     # against.
@@ -172,6 +178,11 @@ READER_PROHIBITED: dict[str, frozenset[str]] = dict.fromkeys(
 READER_INHERITED_WRITES: dict[str, frozenset[str]] = {"File": frozenset({"create", "write", "delete"})}
 
 
+# Query reports the reader may run (via a `Custom Role` preserving the report's
+# built-in roles plus the reader's role).
+READER_REPORTS: tuple[str, ...] = ("Trial Balance",)
+
+
 @dataclasses.dataclass(frozen=True)
 class Policy:
     """One identity on the books site: its role, its user, and what that role may touch."""
@@ -180,6 +191,7 @@ class Policy:
     user: str
     first_name: str
     grants: tuple[PermissionGrant, ...]
+    reports: tuple[str, ...] = ()
 
 
 def bot_policy(role: str, user: str, first_name: str) -> Policy:
@@ -188,8 +200,8 @@ def bot_policy(role: str, user: str, first_name: str) -> Policy:
 
 
 def reader_policy(role: str, user: str, first_name: str) -> Policy:
-    """The reader: `READER_GRANTS`, held by the role and user the books name."""
-    return Policy(role, user, first_name, READER_GRANTS)
+    """The reader: `READER_GRANTS` and `READER_REPORTS`, held by the role and user the books name."""
+    return Policy(role, user, first_name, READER_GRANTS, READER_REPORTS)
 
 
 # Frappe permissions are per doctype and per flag: the insert-based probe
@@ -265,6 +277,38 @@ def _grant_label(doctype: str, permlevel: int) -> str:
     return doctype if permlevel == 0 else f"{doctype} (permlevel {permlevel})"
 
 
+def _ensure_report_role(client: _ProvisionClient, report_name: str, role: str) -> None:
+    """Ensure `role` is permitted to run `report_name` via Frappe's `Custom Role` table.
+
+    Creating a `Custom Role` overrides the Report's built-in `roles` child table,
+    so every built-in role on the Report is copied over before appending `role`.
+    """
+    existing = client.call(
+        "frappe.client.get_list",
+        {"doctype": "Custom Role", "filters": {"report": report_name}, "fields": ["name"]},
+    )
+    if existing:
+        name = existing[0]["name"]
+        doc = client.get("Custom Role", name)
+        roles = [r["role"] for r in doc.get("roles", []) if isinstance(r, dict) and r.get("role")]
+        if role not in roles:
+            roles.append(role)
+            client.update("Custom Role", name, {"roles": [{"role": r} for r in roles]})
+        return
+    report = client.get("Report", report_name)
+    roles = [r["role"] for r in report.get("roles", []) if isinstance(r, dict) and r.get("role")]
+    if role not in roles:
+        roles.append(role)
+    client.insert(
+        "Custom Role",
+        {
+            "report": report_name,
+            "ref_doctype": report.get("ref_doctype"),
+            "roles": [{"role": r} for r in roles],
+        },
+    )
+
+
 def provision(client: _ProvisionClient, policy: Policy) -> ProvisionReport:
     """Create or repair `policy`'s role and user to exactly what it describes, and mint a fresh key.
 
@@ -288,6 +332,9 @@ def provision(client: _ProvisionClient, policy: Policy) -> ProvisionReport:
         step = f"revoking grants {policy.role!r} should not hold"
         keep = frozenset((g.doctype, g.permlevel) for g in policy.grants)
         revoked = revoke_grants_except(client, policy.role, keep=keep)
+        for report_name in policy.reports:
+            step = f"granting report {report_name!r} to {policy.role!r}"
+            _ensure_report_role(client, report_name, policy.role)
         step = f"reconciling the user {policy.user!r}"
         user = ensure_user(client, policy.user, first_name=policy.first_name, roles=frozenset({policy.role}))
     except Exception as exc:
