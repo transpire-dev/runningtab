@@ -17,7 +17,7 @@ from typing import Any, Protocol
 
 from runningtab.period.csvfmt import money
 from runningtab.period.ledger import GLRow
-from runningtab.period.quarter import Quarter
+from runningtab.period.quarter import PeriodSpan, Quarter
 
 _DRAFT_DOCTYPES = ("Journal Entry", "Purchase Invoice")
 _CENT = Decimal("0.01")
@@ -54,8 +54,8 @@ def _amount(value: object) -> Decimal:
     return Decimal(str(value)).quantize(_CENT, rounding=ROUND_HALF_UP)
 
 
-def _suspense_blockers(rows: Sequence[GLRow], suspense_account: str, quarter: Quarter) -> list[Blocker]:
-    """Every row from the same ledger read the package builds from that landed on suspense, dated in the quarter.
+def _suspense_blockers(rows: Sequence[GLRow], suspense_account: str, span: PeriodSpan) -> list[Blocker]:
+    """Every row from the same ledger read the package builds from that landed on suspense, dated in the span.
 
     Reusing `rows` rather than a second, separately-filtered GL Entry query
     means this can never disagree with what the package itself will contain.
@@ -71,12 +71,12 @@ def _suspense_blockers(rows: Sequence[GLRow], suspense_account: str, quarter: Qu
             ),
         )
         for row in rows
-        if row.account == suspense_account and quarter.start <= row.posting_date <= quarter.end
+        if row.account == suspense_account and span.start <= row.posting_date <= span.end
     ]
 
 
-def _unreconciled_blockers(client: _Reader, company: str, quarter: Quarter) -> list[Blocker]:
-    """Submitted Bank Transactions dated in the quarter ERPNext has not fully allocated.
+def _unreconciled_blockers(client: _Reader, company: str, span: PeriodSpan) -> list[Blocker]:
+    """Submitted Bank Transactions dated in the span ERPNext has not fully allocated.
 
     ERPNext marks a Bank Transaction "Reconciled" only once it is submitted
     (`docstatus = 1`) and its `unallocated_amount` reaches zero or below
@@ -89,8 +89,8 @@ def _unreconciled_blockers(client: _Reader, company: str, quarter: Quarter) -> l
         filters=[
             ["company", "=", company],
             ["docstatus", "=", 1],
-            ["date", ">=", quarter.start.isoformat()],
-            ["date", "<=", quarter.end.isoformat()],
+            ["date", ">=", span.start.isoformat()],
+            ["date", "<=", span.end.isoformat()],
             ["unallocated_amount", ">", 0],
         ],
         order_by="name asc",
@@ -106,10 +106,10 @@ def _unreconciled_blockers(client: _Reader, company: str, quarter: Quarter) -> l
     ]
 
 
-def _draft_blockers(client: _Reader, company: str, quarter: Quarter, doctype: str) -> list[Blocker]:
-    """Draft (`docstatus = 0`) documents of `doctype` dated in the quarter.
+def _draft_blockers(client: _Reader, company: str, span: PeriodSpan, doctype: str) -> list[Blocker]:
+    """Draft (`docstatus = 0`) documents of `doctype` dated in the span.
 
-    A draft dated in a quarter that has closed can never be submitted, so
+    A draft dated in a period that has closed can never be submitted, so
     leaving one there strands whatever work it represents.
     """
     rows = client.iter_all(
@@ -118,8 +118,8 @@ def _draft_blockers(client: _Reader, company: str, quarter: Quarter, doctype: st
         filters=[
             ["company", "=", company],
             ["docstatus", "=", 0],
-            ["posting_date", ">=", quarter.start.isoformat()],
-            ["posting_date", "<=", quarter.end.isoformat()],
+            ["posting_date", ">=", span.start.isoformat()],
+            ["posting_date", "<=", span.end.isoformat()],
         ],
         order_by="name asc",
     )
@@ -134,13 +134,23 @@ def _draft_blockers(client: _Reader, company: str, quarter: Quarter, doctype: st
     ]
 
 
+suspense_blockers = _suspense_blockers
+unreconciled_blockers = _unreconciled_blockers
+
+
+def draft_blockers(client: _Reader, company: str, span: PeriodSpan, doctype: str | None = None) -> list[Blocker]:
+    """Draft (`docstatus = 0`) documents dated in `span` (for `doctype`, or all draft-checked doctypes)."""
+    doctypes = (doctype,) if doctype is not None else _DRAFT_DOCTYPES
+    return [blocker for dt_name in doctypes for blocker in _draft_blockers(client, company, span, dt_name)]
+
+
 def read_blockers(
     client: _Reader, company: str, quarter: Quarter, suspense_account: str, rows: Sequence[GLRow]
 ) -> list[Blocker]:
     """Everything that must be resolved in ERPNext before `quarter` can close, sorted by (kind, name)."""
     blockers = [
-        *_suspense_blockers(rows, suspense_account, quarter),
-        *_unreconciled_blockers(client, company, quarter),
-        *[blocker for doctype in _DRAFT_DOCTYPES for blocker in _draft_blockers(client, company, quarter, doctype)],
+        *suspense_blockers(rows, suspense_account, quarter),
+        *unreconciled_blockers(client, company, quarter),
+        *draft_blockers(client, company, quarter),
     ]
     return sorted(blockers, key=_order)

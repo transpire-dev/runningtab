@@ -6,10 +6,24 @@ import dataclasses
 import datetime as dt
 import re
 from collections.abc import Sequence
+from typing import Protocol
 
 from runningtab.period import PeriodError
 
 _QUARTER = re.compile(r"(?P<year>\d{4})Q(?P<number>[1-4])")
+
+
+class PeriodSpan(Protocol):
+    """A named inclusive date span `[start, end]` that balances and readiness checks operate on."""
+
+    @property
+    def start(self) -> dt.date: ...
+
+    @property
+    def end(self) -> dt.date: ...
+
+    @property
+    def label(self) -> str: ...
 
 
 @dataclasses.dataclass(frozen=True, order=True)
@@ -60,6 +74,49 @@ class Quarter:
 
 
 @dataclasses.dataclass(frozen=True)
+class TaxYear:
+    """One calendar tax year, optionally capped at an `as_of` date for YTD runs."""
+
+    year: int
+    as_of: dt.date | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.year, bool) or self.year < 1 or self.year > dt.MAXYEAR:
+            raise PeriodError(f"invalid tax year {self.year!r}: year must be between 1 and {dt.MAXYEAR}")
+        year_start = dt.date(self.year, 1, 1)
+        year_end = dt.date(self.year, 12, 31)
+        if self.as_of is not None and not (year_start <= self.as_of <= year_end):
+            raise PeriodError(
+                f"as_of date {self.as_of.isoformat()} is outside tax year {self.year} "
+                f"({year_start.isoformat()}..{year_end.isoformat()})"
+            )
+
+    @classmethod
+    def parse(cls, year: int, as_of: dt.date | None = None) -> TaxYear:
+        """Construct and validate a `TaxYear` for `year` and optional `as_of` date."""
+        return cls(year=year, as_of=as_of)
+
+    @property
+    def label(self) -> str:
+        return str(self.year)
+
+    @property
+    def start(self) -> dt.date:
+        return dt.date(self.year, 1, 1)
+
+    @property
+    def end(self) -> dt.date:
+        return self.as_of if self.as_of is not None else dt.date(self.year, 12, 31)
+
+    @property
+    def is_partial(self) -> bool:
+        return self.end < dt.date(self.year, 12, 31)
+
+    def has_ended(self, today: dt.date) -> bool:
+        return today > self.end
+
+
+@dataclasses.dataclass(frozen=True)
 class FiscalYear:
     """An ERPNext Fiscal Year: P&L accounts reset at its start."""
 
@@ -68,23 +125,23 @@ class FiscalYear:
     end: dt.date
 
 
-def fiscal_year_for(quarter: Quarter, years: Sequence[FiscalYear]) -> FiscalYear:
-    """The one Fiscal Year that wholly contains `quarter`.
+def fiscal_year_for(span: PeriodSpan, years: Sequence[FiscalYear]) -> FiscalYear:
+    """The one Fiscal Year that wholly contains `span`.
 
-    Refuses a quarter no year holds, one split across two, and more than one
+    Refuses a span no year holds, one split across two, and more than one
     candidate -- the opening balance of every P&L account depends on the
     answer, so it is never guessed.
     """
-    holding = [y for y in years if y.start <= quarter.start and quarter.end <= y.end]
+    holding = [y for y in years if y.start <= span.start and span.end <= y.end]
     if len(holding) == 1:
         return holding[0]
     if len(holding) > 1:
         names = ", ".join(sorted(y.name for y in holding))
-        raise PeriodError(f"{quarter.label} sits in more than one ERPNext Fiscal Year: {names}")
-    touching = [y for y in years if y.start <= quarter.end and quarter.start <= y.end]
+        raise PeriodError(f"{span.label} sits in more than one ERPNext Fiscal Year: {names}")
+    touching = [y for y in years if y.start <= span.end and span.start <= y.end]
     if touching:
         raise PeriodError(
-            f"{quarter.label} does not fall within a single Fiscal Year; it spans "
+            f"{span.label} does not fall within a single Fiscal Year; it spans "
             f"{', '.join(sorted(y.name for y in touching))}"
         )
-    raise PeriodError(f"{quarter.label}: no ERPNext Fiscal Year covers it; create one first")
+    raise PeriodError(f"{span.label}: no ERPNext Fiscal Year covers it; create one first")
