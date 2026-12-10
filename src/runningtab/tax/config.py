@@ -85,7 +85,7 @@ SUPPORTED_METHODS: frozenset[str] = frozenset({"accrual"})
 SUPPORTED_STATES: frozenset[str] = frozenset({"CA"})
 
 _TOP_LEVEL_KEYS: frozenset[str] = frozenset({"entity", "member", "accounts"})
-_ENTITY_KEYS: tuple[str, ...] = (
+_ENTITY_REQUIRED_KEYS: tuple[str, ...] = (
     "structure",
     "method",
     "states",
@@ -93,6 +93,15 @@ _ENTITY_KEYS: tuple[str, ...] = (
     "business_start_date",
     "state_of_formation",
 )
+_ENTITY_OPTIONAL_STR_KEYS: tuple[str, ...] = (
+    "legal_name",
+    "ein",
+    "ca_sos_file_number",
+    "address",
+    "business_activity",
+    "business_activity_code",
+)
+_ENTITY_ALL_KEYS: frozenset[str] = frozenset((*_ENTITY_REQUIRED_KEYS, *_ENTITY_OPTIONAL_STR_KEYS))
 _MEMBER_REQUIRED_KEYS: tuple[str, ...] = (
     "id",
     "name",
@@ -129,6 +138,12 @@ class EntityConfig:
     active_business: bool
     business_start_date: dt.date
     state_of_formation: str
+    legal_name: str | None = None
+    ein: str | None = None
+    ca_sos_file_number: str | None = None
+    address: str | None = None
+    business_activity: str | None = None
+    business_activity_code: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -244,6 +259,13 @@ def _parse_opening_capital(value: Any, where: str, problems: list[str]) -> dict[
     return result
 
 
+def _parse_optional_entity_fields(raw: Mapping[str, Any], problems: list[str]) -> dict[str, str | None]:
+    return {
+        key: _non_empty_str(raw[key], f"entity.{key}", problems) if key in raw else None
+        for key in _ENTITY_OPTIONAL_STR_KEYS
+    }
+
+
 def _parse_entity(data: Mapping[str, Any], problems: list[str]) -> EntityConfig | None:
     raw = data.get("entity")
     if raw is None:
@@ -253,9 +275,9 @@ def _parse_entity(data: Mapping[str, Any], problems: list[str]) -> EntityConfig 
         problems.append("entity: must be a table")
         return None
 
-    for key in sorted(raw.keys() - set(_ENTITY_KEYS)):
+    for key in sorted(raw.keys() - _ENTITY_ALL_KEYS):
         problems.append(f"entity.{key}: unknown key")
-    for key in _ENTITY_KEYS:
+    for key in _ENTITY_REQUIRED_KEYS:
         if key not in raw:
             problems.append(f"entity.{key}: missing")
 
@@ -287,6 +309,8 @@ def _parse_entity(data: Mapping[str, Any], problems: list[str]) -> EntityConfig 
         else None
     )
 
+    optional_entity = _parse_optional_entity_fields(raw, problems)
+
     if (
         structure is None
         or method is None
@@ -302,6 +326,12 @@ def _parse_entity(data: Mapping[str, Any], problems: list[str]) -> EntityConfig 
         active_business=active_business,
         business_start_date=start_date,
         state_of_formation=state_of_formation,
+        legal_name=optional_entity["legal_name"],
+        ein=optional_entity["ein"],
+        ca_sos_file_number=optional_entity["ca_sos_file_number"],
+        address=optional_entity["address"],
+        business_activity=optional_entity["business_activity"],
+        business_activity_code=optional_entity["business_activity_code"],
     )
 
 
