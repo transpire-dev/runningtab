@@ -19,7 +19,7 @@ from __future__ import annotations
 import datetime as dt
 from collections import defaultdict
 from collections.abc import Callable, Sequence
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal, Protocol
 
 from runningtab.period.balances import TrialBalance
@@ -38,6 +38,7 @@ _PARTY_SUMMARY_REPORT: dict[Kind, str] = {
     "Payable": "Accounts Payable Summary",
 }
 _ZERO = Decimal(0)
+_CENT = Decimal("0.01")
 
 
 class _Caller(Protocol):
@@ -108,7 +109,10 @@ def read_party_summary(
 
 
 def _decimal(row: dict[str, Any], field: str) -> Decimal:
-    return Decimal(str(row.get(field) or 0))
+    # ERPNext's query_report sums GL entries in binary float, so values like
+    # 3045.36 can arrive as 3045.3599999999997; quantize to cents to match
+    # `readiness._amount` and ERPNext's stored currency precision.
+    return Decimal(str(row.get(field) or 0)).quantize(_CENT, rounding=ROUND_HALF_UP)
 
 
 def _trial_balance_figures(row: dict[str, Any]) -> tuple[Decimal, Decimal, Decimal, Decimal]:
