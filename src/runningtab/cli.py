@@ -151,7 +151,7 @@ from runningtab.period.manifest import ManifestFacts, render_manifest
 from runningtab.period.open_items import open_items
 from runningtab.period.package import Package, PackageInputs, build_package, sha256sums, write_package
 from runningtab.period.qbo_map import load_qbo_map
-from runningtab.period.quarter import FiscalYear, Quarter, TaxYear, fiscal_year_for
+from runningtab.period.quarter import FiscalYear, Quarter, TaxYear, fiscal_year_for, resolve_tax_fiscal_year
 from runningtab.period.readiness import Blocker, read_blockers
 from runningtab.period.record import (
     GcsRecord,
@@ -3065,6 +3065,7 @@ def _print_tax_report(report: TaxCheckReport) -> None:
 class _TaxLiveState:
     site_url: str
     company: str
+    tax_year: TaxYear
     tb: TrialBalance
     report: TaxCheckReport
 
@@ -3085,10 +3086,19 @@ def _read_tax_live(
         resolved = company or coa.sole_company(client)
         abbr = company_abbr(client, resolved)
         fiscal_years = read_fiscal_years(client, resolved)
-        fiscal_year = fiscal_year_for(tax_year, fiscal_years)
-        rows = read_gl(client, resolved, tax_year.end)
+        resolved_tax_year, fiscal_year = resolve_tax_fiscal_year(tax_year, fiscal_years)
+        rows = read_gl(client, resolved, resolved_tax_year.end)
+        year_start = dt.date(resolved_tax_year.year, 1, 1)
+        if resolved_tax_year.start > year_start:
+            earlier = [r for r in rows if year_start <= r.posting_date < resolved_tax_year.start]
+            if earlier:
+                names = ", ".join(sorted(r.name for r in earlier)[:5])
+                raise PeriodError(
+                    f"{len(earlier)} GL Entries are dated before Fiscal Year {fiscal_year.name} starts "
+                    f"({resolved_tax_year.start.isoformat()}): {names}"
+                )
         index = index_accounts(chart, abbr)
-        tb = trial_balance(rows, index, tax_year, fiscal_year)
+        tb = trial_balance(rows, index, resolved_tax_year, fiscal_year)
         report = run_tax_check(
             tb=tb,
             config=config,
@@ -3098,10 +3108,10 @@ def _read_tax_live(
             client=client,
             company=resolved,
             fiscal_year=fiscal_year,
-            tax_year=tax_year,
+            tax_year=resolved_tax_year,
             today=today,
         )
-    return _TaxLiveState(site_url=reader_config.url, company=resolved, tb=tb, report=report)
+    return _TaxLiveState(site_url=reader_config.url, company=resolved, tax_year=resolved_tax_year, tb=tb, report=report)
 
 
 def _load_validated_tax_config(books: Books) -> tuple[TaxConfig, list[ChartEntry]]:
@@ -3218,10 +3228,11 @@ def tax_export(
         )
         raise typer.Exit(code=1)
 
-    is_draft = (not tax_year.has_ended(today)) or tax_year.is_partial or (not state.report.ok)
+    resolved_tax_year = state.tax_year
+    is_draft = (not resolved_tax_year.has_ended(today)) or resolved_tax_year.is_partial or (not state.report.ok)
     directory = output or pathlib.Path(f"{year}-TAX-DRAFT" if is_draft else f"{year}-TAX")
     try:
-        tax_return = compute_tax_return(state.tb, config, tax_year, allow_draft=allow_draft and is_draft)
+        tax_return = compute_tax_return(state.tb, config, resolved_tax_year, allow_draft=allow_draft and is_draft)
         package = build_tax_package(state.tb, tax_return, state.report, config, is_draft=is_draft)
         manifest = render_tax_manifest(
             tax_return=tax_return,
