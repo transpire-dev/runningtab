@@ -13,6 +13,8 @@ outside accountant can read.
 - [Set up a site](https://transpire-dev.github.io/runningtab/how-to/set-up/)
 - [Daily operations](https://transpire-dev.github.io/runningtab/how-to/daily/)
 - [Close a quarter](https://transpire-dev.github.io/runningtab/how-to/close-a-quarter/)
+- [Prepare annual tax schedules](https://transpire-dev.github.io/runningtab/how-to/tax-schedules/)
+- [Changelog](https://github.com/transpire-dev/runningtab/blob/main/CHANGELOG.md)
 
 Every command's flags, defaults and exit codes are in `runningtab <command> --help`.
 
