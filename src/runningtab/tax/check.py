@@ -177,7 +177,7 @@ def _collect_blockers(
         )
 
     # 6. Misaligned ERPNext Fiscal Year for YYYY.
-    expected_start = dt.date(tax_year.year, 1, 1)
+    expected_start = tax_year.start
     expected_end = dt.date(tax_year.year, 12, 31)
     if fiscal_year.start != expected_start or fiscal_year.end != expected_end:
         findings.append(
